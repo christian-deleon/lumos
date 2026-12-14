@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- **Configurable keybindings (`[keybindings]`)**: remap Lumos actions to custom key sequences in `config.toml`, applied across `emacs`, `vi-insert`, and (where non-conflicting) `vi-command` keymaps, with your previous Readline bindings restored on reload or `enable -d lumos`.
+
+### Fixed
+
+- **Subcommand typo suggestions**: ghost text no longer suggests a mistyped subcommand that has only ever failed (for example `tofu appyl`) when a working command differing by one edit exists, so the intended command (`tofu apply`) is suggested instead; commands that fail legitimately are unaffected.
+
 ## [0.5.0] - 2026-12-10
 
 ### Added
@@ -88,7 +98,8 @@ Initial public release of **Lumos** — a native Bash 5+ line-editor plugin (`en
 - **Shell & environment hardening**: safe `enable -d lumos` unload (`lumos_builtin_unload` + `RTLD_NODELETE`), full Emacs + Vi (`vi-insert` / `vi-command`) keymap support, `lumos doctor` diagnostics, `TERM=dumb`/`TERM=linux`/`NO_COLOR` guards, and glibc `2.28` release compatibility.
 - **Packaging**: `install.sh` (SHA-256 verified), `share/lumos.bash` loader, AUR `PKGBUILD`s (`lumos-bin` and `lumos-git`), Homebrew formula (`christian-deleon/tap/lumos`), and Nix flake (`flake.nix`).
 
-[Unreleased]: https://github.com/christian-deleon/lumos/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/christian-deleon/lumos/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/christian-deleon/lumos/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/christian-deleon/lumos/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/christian-deleon/lumos/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/christian-deleon/lumos/compare/v0.3.0...v0.3.1

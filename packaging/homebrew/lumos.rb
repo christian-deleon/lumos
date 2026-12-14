@@ -1,7 +1,7 @@
 class Lumos < Formula
   desc "Native Bash 5+ line-editor plugin with ghost autosuggestions, syntax highlighting, and inline fuzzy pickers"
   homepage "https://github.com/christian-deleon/lumos"
-  version "0.5.0"
+  version "0.6.0"
   license "MIT"
 
   head "https://github.com/christian-deleon/lumos.git", branch: "main"
@@ -9,22 +9,22 @@ class Lumos < Formula
   on_macos do
     on_arm do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-darwin_aarch64.tar.gz"
-      sha256 "4491be41286bebd9e5db9fca7b14f5514409ce636b276fd291b954d4c5dfc3db"
+      sha256 "020ede02a02dd9e2f02282f069f4ce5002c994ff7e7293d4ce6c79d4f73a740a"
     end
     on_intel do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-darwin_x86_64.tar.gz"
-      sha256 "b465a1e1cdc01a247cb58f943d218790a6a93a39affb0a379d3da01ba3ed237a"
+      sha256 "7e6f62a5c7b95ec627257ed007963bdea3fe0b09001f6ba83afe504211499290"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-linux_aarch64.tar.gz"
-      sha256 "205b07249f793dd1002021627df9791a8729e2135223040f5ac9d11a85bb925a"
+      sha256 "8d05faecac8d15b225a120db0939a4836c70e66562b8b0fac8cbd34a1f7a743c"
     end
     on_intel do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-linux_x86_64.tar.gz"
-      sha256 "bd6d74525a45ea6baddb1f5ea0d6021706c358eb3d34e3a14b5ef5f682b7b1dc"
+      sha256 "00e7fadcfa097e22ab33fb45ffc4c9fb11ec46ca38afa046c234372c593bd83d"
     end
   end
 

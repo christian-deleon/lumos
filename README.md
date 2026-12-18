@@ -12,6 +12,7 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 - **Offline typo fix ("did you mean")** — detects mistyped commands and subcommands offline using `$PATH`, builtins, aliases, discovered subcommands, and frecency; shows a dim inline `→ <fix>` preview while typing and a muted `did you mean:` hint after failed commands, applied on demand with `Alt+X` without auto-executing.
 - **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search (with failure-aware search ranking, `Ctrl+D` scope cycling across global, session, directory, git repo, and host, structured filters `cwd:`/`exit:`/`after:`/`before:`/`duration:`, and fzf-style operators `^prefix`/`suffix$`/`'exact`/`!negate`), multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
 - **Alias, dot-path & abbreviation expansion** — expands aliases (with a dim inline preview), `...` dot-paths, and custom mid-line abbreviations on `Enter` or in place with `Alt+E`, plus reminders when a shorter alias exists.
+- **Multi-line editing** — pasted or recalled multi-line commands stay one editable buffer with highlighting and suggestions, laid out below the prompt so every line starts in the same column while the prompt row shows the keys that apply: `↑`/`↓` move between lines before falling back to history, `Home`/`Ctrl+A` and `End`/`Ctrl+E` stop at the current line first, `Alt+Enter` adds a line (Emacs mode), and opt-in smart `Enter` (`features.smart_enter`) keeps unfinished commands (open quotes, blocks, heredocs, trailing `|` or `\`) open for editing instead of dropping to Bash's `>` prompt.
 - **Prefix history search & `sudo` toggle** — `↑`/`↓` filters history by the current prefix (preferring the current session before falling back to shared history); `Alt+S` toggles a leading `sudo ` without moving your cursor.
 - **Structured SQLite history & frecency store** — persists per-execution metadata (`timestamp`, `duration_ms`, `exit_code`, `cwd`, `git_root`, `host`, `session_id`, `actor`/`agent`, `raw_cmd`, `expanded_cmd`) in a bundled WAL-mode SQLite database (`~/.local/state/lumos/lumos.db`, mode `0600`), syncs across open shells at prompt boundaries via `PRAGMA data_version`, auto-migrates legacy `history.tsv`/`stats.tsv`/`.bash_history`, scrubs literal secrets, drops exit-`127` typos, and respects `HISTCONTROL`/`HISTIGNORE`.
 
@@ -19,17 +20,19 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 
 | Key                          | Action                                                                                                                                  |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `→` / `End` / `Ctrl+F`       | Accept full ghost or fuzzy suggestion (at end of line)                                                                                  |
+| `→` / `End` / `Ctrl+F`       | Accept full ghost or fuzzy suggestion (at end of line); without one, `End` moves to the end of the current line                         |
 | `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of ghost suggestion                                                                                                    |
 | `Alt+N` / `Alt+P`            | Cycle inline fuzzy suggestions                                                                                                          |
 | `Ctrl+R`                     | Fuzzy history & catalog picker (`Ctrl+S` sort, `Ctrl+D` scope: global/session/dir/repo/host, `Ctrl+T` catalog, `Ctrl+X`/`Alt+D` delete) |
 | `Tab`                        | Complete (opens inline fuzzy picker when multiple candidates match)                                                                     |
 | `Shift+Tab`                  | Fuzzy subcommand-tree picker for the current command                                                                                    |
-| `↑` / `↓`                    | Prefix-filtered history navigation (prefers current session, then shared history)                                                       |
+| `↑` / `↓`                    | Move between lines of a multi-line command; otherwise prefix-filtered history navigation (prefers current session, then shared history) |
+| `Home` / `Ctrl+A`, `Ctrl+E`  | Move to the start / end of the current line, then of the whole multi-line command                                                       |
+| `Alt+Enter`                  | Insert a new line without executing (Emacs mode; in vi mode `Esc Enter` keeps running the command)                                      |
 | `Alt+S`                      | Toggle leading `sudo `                                                                                                                  |
 | `Alt+E`                      | Expand aliases, dot-paths, and abbreviations in place                                                                                   |
 | `Alt+X`                      | Apply suggested typo fix (on the current line, or insert the last failed command's fix on an empty prompt)                              |
-| `Enter`                      | Expand and execute                                                                                                                      |
+| `Enter`                      | Expand and execute (with `features.smart_enter`, adds a new line while the command is unfinished; `Ctrl+J` always executes)             |
 
 All shortcuts above (except `Enter`) can be remapped to custom keys, multi-key chords (such as `"Ctrl+X s"`), or `"none"` to keep stock Readline bindings under `[keybindings]` in `~/.config/lumos/config.toml` (auto-reloaded on save; see [docs/configuration.md](docs/configuration.md#keybindings)).
 

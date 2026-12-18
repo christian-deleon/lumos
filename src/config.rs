@@ -404,6 +404,7 @@ pub struct FeaturesConfig {
     pub sudo_toggle: bool,
     pub alias_remind: bool,
     pub typo_fix: bool,
+    pub smart_enter: bool,
 }
 
 impl Default for FeaturesConfig {
@@ -422,6 +423,7 @@ impl Default for FeaturesConfig {
             sudo_toggle: true,
             alias_remind: true,
             typo_fix: true,
+            smart_enter: false,
         }
     }
 }
@@ -739,6 +741,7 @@ where
     apply("LUMOS_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
     apply("LUMOS_ALIAS_TIP", &mut cfg.features.alias_remind);
     apply("LUMOS_TYPO_FIX", &mut cfg.features.typo_fix);
+    apply("LUMOS_SMART_ENTER", &mut cfg.features.smart_enter);
     apply("LUMOS_ALIAS_EXPAND", &mut cfg.alias_expand.enabled);
     apply("LUMOS_ALIAS_PREVIEW", &mut cfg.alias_expand.preview);
     apply("LUMOS_DOT_EXPAND", &mut cfg.dot_expand.enabled);
@@ -950,6 +953,18 @@ ignore = ["secret-*", "tmp *"]
         let env_off: HashMap<&str, &str> = HashMap::from([("LUMOS_HISTORY_PREFER_SESSION", "0")]);
         apply_env_overrides(&mut cfg, |k| env_off.get(k).map(|v| (*v).to_string()));
         assert!(!cfg.history.prefer_session);
+    }
+
+    #[test]
+    fn smart_enter_defaults_off_and_honors_toml_and_env_override() {
+        assert!(!LumosConfig::default().features.smart_enter);
+
+        let mut cfg = parse_config("[features]\nsmart_enter = true\n");
+        assert!(cfg.features.smart_enter);
+
+        let env_off: HashMap<&str, &str> = HashMap::from([("LUMOS_SMART_ENTER", "0")]);
+        apply_env_overrides(&mut cfg, |k| env_off.get(k).map(|v| (*v).to_string()));
+        assert!(!cfg.features.smart_enter);
     }
 
     #[test]

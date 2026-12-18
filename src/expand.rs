@@ -335,4 +335,17 @@ mod tests {
         disabled.preview = false;
         assert_eq!(preview_alias_expand("frk", &aliases, &disabled), None);
     }
+
+    #[test]
+    fn expands_every_pasted_line_but_never_heredoc_bodies() {
+        let aliases = sample_aliases();
+        let cfg = sample_config();
+
+        let res = expand_line("k get pods\nk logs web", &aliases, &cfg);
+        assert_eq!(res.line, "kubectl get pods\nkubectl logs web");
+
+        let heredoc = "cat <<EOF\nk ... G\nEOF\nk get nodes";
+        let res = expand_line(heredoc, &aliases, &cfg);
+        assert_eq!(res.line, "cat <<EOF\nk ... G\nEOF\nkubectl get nodes");
+    }
 }

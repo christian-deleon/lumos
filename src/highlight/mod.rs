@@ -586,5 +586,20 @@ mod tests {
         let spans = highlight_line(line, Some(line.len()), &env);
         assert_eq!(style_at(&spans, line, "echo"), &Style::Builtin);
         assert_eq!(style_at(&spans, line, "done"), &Style::Keyword);
+
+        let line = "ls\n# note\ncat x";
+        let spans = highlight_line(line, Some(line.len()), &env);
+        assert_contiguous_partition(&spans, line);
+        assert_eq!(style_at(&spans, line, "# note"), &Style::Comment);
+        assert_eq!(style_at(&spans, line, "cat"), &Style::ValidCommand);
+
+        let line = "cat <<EOF\nbogus body\nEOF\nls";
+        let spans = highlight_line(line, Some(line.len()), &env);
+        assert_contiguous_partition(&spans, line);
+        assert_eq!(style_at(&spans, line, "bogus"), &Style::String);
+        assert_eq!(
+            style_at_offset(&spans, line.len() - 1),
+            &Style::ValidCommand
+        );
     }
 }

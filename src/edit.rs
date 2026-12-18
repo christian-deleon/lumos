@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 use crate::render::is_terminal_control_char;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +294,54 @@ pub fn toggle_sudo(line: &str, cursor_byte: usize) -> (String, usize) {
     }
 }
 
+/// Direction of a cursor move between the logical lines of a multi-line buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalDir {
+    Up,
+    Down,
+}
+
+/// Byte offset `point` would move to on the adjacent logical line, keeping its display column
+/// (clamped to that line's end), or `None` when there is no line in that direction.
+pub fn vertical_move_target(buf: &str, point: usize, dir: VerticalDir) -> Option<usize> {
+    let point = point.min(buf.len());
+    let (start, end) = logical_line_bounds(buf, point);
+    let col = UnicodeWidthStr::width(&buf[start..point]);
+    let (target_start, target_end) = match dir {
+        VerticalDir::Up if start > 0 => logical_line_bounds(buf, start - 1),
+        VerticalDir::Down if end < buf.len() => logical_line_bounds(buf, end + 1),
+        _ => return None,
+    };
+    let mut width = 0usize;
+    for (idx, ch) in buf[target_start..target_end].char_indices() {
+        width += UnicodeWidthChar::width(ch).unwrap_or(0);
+        if width > col {
+            return Some(target_start + idx);
+        }
+    }
+    Some(target_end)
+}
+
+/// Start of the logical line containing `point`, or the buffer start when already there.
+pub fn line_start_target(buf: &str, point: usize) -> usize {
+    let point = point.min(buf.len());
+    let (start, _) = logical_line_bounds(buf, point);
+    if start == point { 0 } else { start }
+}
+
+/// End of the logical line containing `point`, or the buffer end when already there.
+pub fn line_end_target(buf: &str, point: usize) -> usize {
+    let point = point.min(buf.len());
+    let (_, end) = logical_line_bounds(buf, point);
+    if end == point { buf.len() } else { end }
+}
+
+fn logical_line_bounds(buf: &str, point: usize) -> (usize, usize) {
+    let start = buf[..point].rfind('\n').map_or(0, |i| i + 1);
+    let end = buf[point..].find('\n').map_or(buf.len(), |i| point + i);
+    (start, end)
+}
+
 /// Check whether `line` begins with an expansion of any `(alias_name, alias_expansion)` pair
 /// at a word boundary, returning the best (longest expansion, shortest alias name) reminder.
 pub fn find_alias_tip<'a>(
@@ -496,5 +546,39 @@ mod tests {
             ),
             "describe "
         );
+    }
+
+    #[test]
+    fn vertical_moves_keep_the_display_column_and_stop_at_the_outer_lines() {
+        let buf = "echo one\n  two\nthree";
+        assert_eq!(vertical_move_target(buf, 12, VerticalDir::Up), Some(3));
+        assert_eq!(vertical_move_target(buf, 12, VerticalDir::Down), Some(18));
+        assert_eq!(vertical_move_target(buf, 6, VerticalDir::Down), Some(14));
+        assert_eq!(vertical_move_target(buf, 20, VerticalDir::Up), Some(14));
+        assert_eq!(vertical_move_target(buf, 3, VerticalDir::Up), None);
+        assert_eq!(vertical_move_target(buf, 18, VerticalDir::Down), None);
+        assert_eq!(vertical_move_target("ls -la", 2, VerticalDir::Up), None);
+        assert_eq!(vertical_move_target("ls -la", 2, VerticalDir::Down), None);
+
+        assert_eq!(vertical_move_target("a\n\nb", 3, VerticalDir::Up), Some(2));
+        assert_eq!(vertical_move_target("a\n\nb", 2, VerticalDir::Up), Some(0));
+
+        let wide = "日本\nabcd";
+        assert_eq!(vertical_move_target(wide, 3, VerticalDir::Down), Some(9));
+        assert_eq!(vertical_move_target(wide, 10, VerticalDir::Up), Some(3));
+        assert_eq!(vertical_move_target(wide, 9, VerticalDir::Up), Some(3));
+    }
+
+    #[test]
+    fn line_start_and_end_stay_on_the_current_line_then_jump_to_the_buffer_edges() {
+        let buf = "echo one\n  two\nthree";
+        assert_eq!(line_start_target(buf, 12), 9);
+        assert_eq!(line_start_target(buf, 9), 0);
+        assert_eq!(line_start_target(buf, 3), 0);
+        assert_eq!(line_start_target(buf, 0), 0);
+        assert_eq!(line_end_target(buf, 10), 14);
+        assert_eq!(line_end_target(buf, 14), 20);
+        assert_eq!(line_end_target(buf, 20), 20);
+        assert_eq!(line_end_target(buf, 3), 8);
     }
 }

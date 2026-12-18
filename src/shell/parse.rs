@@ -3,9 +3,10 @@
 use std::ops::Range;
 
 use super::scan::{
-    ControlKind, find_matching_paren, is_chain_keyword, is_env_assignment, is_shell_keyword,
-    is_wrapper_command, redirect_expects_target, scan_ansi_c_quote, scan_double_quote,
-    scan_operator_or_redirect, scan_single_quote, scan_standalone_quoted, scan_word, unquote_word,
+    ControlKind, HeredocDelimiter, find_matching_paren, heredoc_delimiter, is_chain_keyword,
+    is_env_assignment, is_escaped_at, is_shell_keyword, is_wrapper_command,
+    redirect_expects_target, scan_ansi_c_quote, scan_double_quote, scan_operator_or_redirect,
+    scan_single_quote, scan_standalone_quoted, scan_word, skip_heredoc_bodies, unquote_word,
     wrapper_bypasses_aliases, wrapper_flag_takes_value,
 };
 
@@ -109,6 +110,9 @@ pub struct CommandLine {
     pub comment_range: Option<Range<usize>>,
     /// True if any quote (`'`, `"`, `$'`) remained unclosed at the end of the line.
     pub unclosed_quote: bool,
+    /// True if Bash would prompt for more input (`PS2`) before running this line: an unclosed
+    /// quote, substitution, block, or here-document, or a trailing `|`, `&&`, `||`, or `\`.
+    pub needs_continuation: bool,
 }
 
 impl CommandLine {
@@ -144,11 +148,48 @@ enum Expecting {
     RedirectTarget { return_to_cmd: bool },
 }
 
+/// Compound command still waiting for its closing word or `)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    If,
+    Loop,
+    Case,
+    Brace,
+    Paren,
+}
+
+impl Block {
+    fn opened_by(word: &str) -> Option<Self> {
+        match word {
+            "if" => Some(Self::If),
+            "for" | "select" | "while" | "until" => Some(Self::Loop),
+            "case" => Some(Self::Case),
+            "{" => Some(Self::Brace),
+            _ => None,
+        }
+    }
+
+    fn closed_by(word: &str) -> Option<Self> {
+        match word {
+            "fi" => Some(Self::If),
+            "done" => Some(Self::Loop),
+            "esac" => Some(Self::Case),
+            "}" => Some(Self::Brace),
+            _ => None,
+        }
+    }
+}
+
 struct ParseState {
     segments: Vec<CommandSegment>,
     cur: CommandSegment,
     expecting: Expecting,
     unclosed_quote: bool,
+    open_blocks: Vec<Block>,
+    open_substitution: bool,
+    /// Delimiters whose bodies have not been read yet; left set when a body is unterminated.
+    pending_heredocs: Vec<HeredocDelimiter>,
+    trailing_list_operator: bool,
 }
 
 impl ParseState {
@@ -158,6 +199,87 @@ impl ParseState {
             cur: new_segment(0, None),
             expecting: Expecting::Command,
             unclosed_quote: false,
+            open_blocks: Vec::new(),
+            open_substitution: false,
+            pending_heredocs: Vec::new(),
+            trailing_list_operator: false,
+        }
+    }
+
+    fn track_reserved_word(&mut self, word: &str) {
+        if let Some(block) = Block::opened_by(word) {
+            self.open_blocks.push(block);
+        } else if let Some(block) = Block::closed_by(word) {
+            self.close_block(block);
+        }
+    }
+
+    fn close_block(&mut self, block: Block) {
+        if self.open_blocks.last() == Some(&block) {
+            self.open_blocks.pop();
+        }
+    }
+
+    /// End of the parenthesized group opened at `open` (`((`, `<(`, `>(`), or the line end when
+    /// it is still open.
+    fn paren_group_end(&mut self, bytes: &[u8], open: usize) -> usize {
+        find_matching_paren(bytes, open, bytes.len()).map_or_else(
+            || {
+                self.open_substitution = true;
+                bytes.len()
+            },
+            |close| close + 1,
+        )
+    }
+
+    fn handle_control(&mut self, line: &str, range: Range<usize>, kind: ControlKind) -> usize {
+        let op = &line[range.clone()];
+        match kind {
+            ControlKind::Operator if op == "\n" => {
+                self.push_operator(range.clone());
+                return self.skip_heredoc_bodies(line, range.end);
+            }
+            ControlKind::Operator => {
+                self.trailing_list_operator = matches!(op, "|" | "||" | "&&" | "|&");
+                if op == "(" {
+                    self.open_blocks.push(Block::Paren);
+                }
+                self.push_operator(range.clone());
+            }
+            ControlKind::CloseParen => {
+                self.close_block(Block::Paren);
+                self.trailing_list_operator = false;
+                self.cur.range.end = range.end;
+            }
+            ControlKind::Redirect => {
+                self.trailing_list_operator = false;
+                if let Some(delim) = heredoc_delimiter(line, range.start, range.end) {
+                    self.pending_heredocs.push(delim);
+                }
+                self.cur.args.push(ArgToken {
+                    range: range.clone(),
+                    kind: ArgKind::Redirect,
+                });
+                self.cur.range.end = range.end;
+                if redirect_expects_target(op) {
+                    let return_to_cmd = matches!(self.expecting, Expecting::Command);
+                    self.expecting = Expecting::RedirectTarget { return_to_cmd };
+                }
+            }
+        }
+        range.end
+    }
+
+    fn skip_heredoc_bodies(&mut self, line: &str, pos: usize) -> usize {
+        if self.pending_heredocs.is_empty() {
+            return pos;
+        }
+        match skip_heredoc_bodies(line, pos, line.len(), &self.pending_heredocs) {
+            Some(body_end) => {
+                self.pending_heredocs.clear();
+                body_end
+            }
+            None => line.len(),
         }
     }
 
@@ -293,12 +415,14 @@ impl ParseState {
         }
 
         if !quoted_or_escaped && is_chain_keyword(word) {
+            self.track_reserved_word(word);
             self.push_operator(range);
             return;
         }
 
         self.expecting = Expecting::Argument;
         if !quoted_or_escaped && is_shell_keyword(word) {
+            self.track_reserved_word(word);
             self.cur.keyword = Some(range);
         } else {
             self.cur.command = Some(WordToken {
@@ -316,6 +440,9 @@ impl ParseState {
 }
 
 /// Parse a Bash command line into span-preserving [`CommandSegment`]s.
+///
+/// Newlines separate commands like `;`, and here-document bodies are skipped entirely so their
+/// text is never treated as commands or arguments.
 #[must_use]
 pub fn parse(line: &str) -> CommandLine {
     let bytes = line.as_bytes();
@@ -326,7 +453,7 @@ pub fn parse(line: &str) -> CommandLine {
 
     while pos < end {
         let b = bytes[pos];
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+        if matches!(b, b' ' | b'\t' | b'\r') {
             pos += 1;
             continue;
         }
@@ -337,11 +464,29 @@ pub fn parse(line: &str) -> CommandLine {
                     b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'('
                 ))
         {
+            if let Some(rel) = line[pos..].find('\n') {
+                pos += rel;
+                continue;
+            }
             comment_range = Some(pos..end);
             break;
         }
+        if b == b'('
+            && pos + 1 < end
+            && bytes[pos + 1] == b'('
+            && st.expecting == Expecting::Command
+        {
+            // `(( ... ))` arithmetic: its `<<` and `<` are operators, not redirects.
+            let tok_end = st.paren_group_end(bytes, pos);
+            st.cur.keyword = Some(pos..tok_end);
+            st.cur.range.end = tok_end;
+            st.expecting = Expecting::Argument;
+            st.trailing_list_operator = false;
+            pos = tok_end;
+            continue;
+        }
         if matches!(b, b'<' | b'>') && pos + 1 < end && bytes[pos + 1] == b'(' {
-            let tok_end = find_matching_paren(bytes, pos + 1, end).map_or(end, |c| c + 1);
+            let tok_end = st.paren_group_end(bytes, pos + 1);
             st.cur.substitutions.push(pos..tok_end);
             st.cur.args.push(ArgToken {
                 range: pos..tok_end,
@@ -349,28 +494,15 @@ pub fn parse(line: &str) -> CommandLine {
             });
             st.cur.range.end = tok_end;
             st.expecting = Expecting::Argument;
+            st.trailing_list_operator = false;
             pos = tok_end;
             continue;
         }
         if let Some((op_end, kind)) = scan_operator_or_redirect(bytes, pos, end) {
-            match kind {
-                ControlKind::Operator => st.push_operator(pos..op_end),
-                ControlKind::CloseParen => st.cur.range.end = op_end,
-                ControlKind::Redirect => {
-                    st.cur.args.push(ArgToken {
-                        range: pos..op_end,
-                        kind: ArgKind::Redirect,
-                    });
-                    st.cur.range.end = op_end;
-                    if redirect_expects_target(&line[pos..op_end]) {
-                        let return_to_cmd = matches!(st.expecting, Expecting::Command);
-                        st.expecting = Expecting::RedirectTarget { return_to_cmd };
-                    }
-                }
-            }
-            pos = op_end;
+            pos = st.handle_control(line, pos..op_end, kind);
             continue;
         }
+        st.trailing_list_operator = false;
         if let Some(q_end) = scan_standalone_quoted(bytes, pos, end) {
             if is_quote_unclosed(bytes, pos, q_end) {
                 st.unclosed_quote = true;
@@ -385,12 +517,25 @@ pub fn parse(line: &str) -> CommandLine {
         if word_has_unclosed_quote(bytes, start, word_end) {
             st.unclosed_quote = true;
         }
-        collect_substitutions(bytes, start, word_end, &mut st.cur.substitutions);
+        if collect_substitutions(bytes, start, word_end, &mut st.cur.substitutions) {
+            st.open_substitution = true;
+        }
         st.handle_word(line, start..word_end);
         pos = word_end;
     }
 
     let trailing_limit = comment_range.as_ref().map_or(end, |c| c.start);
+    let trailing_backslash = comment_range.is_none()
+        && !st.unclosed_quote
+        && st.pending_heredocs.is_empty()
+        && is_escaped_at(bytes, 0, end);
+    let needs_continuation = st.unclosed_quote
+        || st.open_substitution
+        || !st.open_blocks.is_empty()
+        || !st.pending_heredocs.is_empty()
+        || st.trailing_list_operator
+        || trailing_backslash;
+
     if !segment_is_empty(&st.cur) || st.segments.is_empty() {
         st.cur.range.end = st.cur.range.end.max(trailing_limit);
         st.segments.push(st.cur);
@@ -403,6 +548,7 @@ pub fn parse(line: &str) -> CommandLine {
         segments: st.segments,
         comment_range,
         unclosed_quote: st.unclosed_quote,
+        needs_continuation,
     }
 }
 
@@ -516,7 +662,13 @@ fn word_has_unclosed_quote(bytes: &[u8], start: usize, end: usize) -> bool {
     false
 }
 
-fn collect_substitutions(bytes: &[u8], start: usize, end: usize, out: &mut Vec<Range<usize>>) {
+/// Record `$(...)` spans in the word, returning `true` if one is still open at `end`.
+fn collect_substitutions(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    out: &mut Vec<Range<usize>>,
+) -> bool {
     let mut i = start;
     while i < end {
         let b = bytes[i];
@@ -535,8 +687,9 @@ fn collect_substitutions(bytes: &[u8], start: usize, end: usize, out: &mut Vec<R
                 continue;
             }
             out.push(i..end);
-            return;
+            return true;
         }
         i += 1;
     }
+    false
 }

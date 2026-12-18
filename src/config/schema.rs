@@ -142,6 +142,13 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
         description: "Offline command/subcommand typo suggestions (inline preview, post-failure hint, Alt+X)",
     },
     ConfigOption {
+        section: Some("features"),
+        key: "smart_enter",
+        aliases: &[],
+        default_toml: "false",
+        description: "Enter adds a new line while the command is unfinished (Ctrl+J always runs it)",
+    },
+    ConfigOption {
         section: Some("keybindings"),
         key: KeyAction::AcceptSuggestion.toml_key(),
         aliases: &[],
@@ -217,6 +224,27 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
         aliases: &[],
         default_toml: KeyAction::TypoFix.default_toml(),
         description: KeyAction::TypoFix.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::InsertNewline.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::InsertNewline.default_toml(),
+        description: KeyAction::InsertNewline.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::LineStart.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::LineStart.default_toml(),
+        description: KeyAction::LineStart.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::LineEnd.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::LineEnd.default_toml(),
+        description: KeyAction::LineEnd.description(),
     },
     ConfigOption {
         section: Some("history"),

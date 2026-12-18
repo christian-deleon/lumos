@@ -279,7 +279,7 @@ fn cmd_status() -> c_int {
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumos {} (symbols={}, attached={}, config={}, ghost={}, failure_ranking={}, gate_destructive={}, predict_next={}, fuzzy={}, typo_fix={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumos {} (symbols={}, attached={}, config={}, ghost={}, failure_ranking={}, gate_destructive={}, predict_next={}, fuzzy={}, typo_fix={}, smart_enter={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
@@ -290,6 +290,7 @@ fn cmd_status() -> c_int {
         cfg.features.predict_next,
         cfg.features.fuzzy_suggest,
         cfg.features.typo_fix,
+        cfg.features.smart_enter,
         cfg.features.history_picker,
         history_count,
         cfg.features.frecency,

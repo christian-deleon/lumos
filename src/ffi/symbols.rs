@@ -59,6 +59,15 @@ pub(super) type VIntFn = unsafe extern "C" fn(c_int);
 pub(super) type RlCommandFn = unsafe extern "C" fn(c_int, c_int) -> c_int;
 pub(super) type DisplayMatchesFn = unsafe extern "C" fn(*mut *mut c_char, c_int, c_int);
 
+/// Readline calls that replace the prompt in the middle of an edit (all in Readline 8.0+).
+pub(super) struct PromptSwap {
+    pub(super) set_prompt: unsafe extern "C" fn(*const c_char) -> c_int,
+    /// Makes the next redisplay start over and print the whole prompt, header rows included.
+    pub(super) reset_line_state: unsafe extern "C" fn() -> c_int,
+    /// Erases the rows Readline drew for the buffer and leaves the cursor on the prompt's last row.
+    pub(super) clear_visible_line: unsafe extern "C" fn() -> c_int,
+}
+
 pub(super) struct Symbols {
     pub(super) rl_redisplay_function: *mut Option<VoidFn>,
     pub(super) rl_redisplay: VoidFn,
@@ -75,6 +84,9 @@ pub(super) struct Symbols {
     pub(super) rl_pending_input: Option<*mut c_int>,
     pub(super) rl_outstream: *mut *mut libc::FILE,
     pub(super) rl_screenwidth: *mut c_int,
+    pub(super) rl_screenheight: Option<*mut c_int>,
+    pub(super) prompt_swap: Option<PromptSwap>,
+    pub(super) rl_editing_mode: Option<*const c_int>,
     pub(super) rl_insert_text: unsafe extern "C" fn(*const c_char) -> c_int,
     pub(super) rl_delete_text: unsafe extern "C" fn(c_int, c_int) -> c_int,
     pub(super) rl_replace_line: unsafe extern "C" fn(*const c_char, c_int),
@@ -97,6 +109,8 @@ pub(super) struct Symbols {
     pub(super) rl_push_macro_input: Option<unsafe extern "C" fn(*mut c_char)>,
     pub(super) rl_forward_char: RlCommandFn,
     pub(super) rl_forward_word: RlCommandFn,
+    pub(super) rl_beg_of_line: Option<RlCommandFn>,
+    pub(super) rl_end_of_line: Option<RlCommandFn>,
     pub(super) rl_newline: RlCommandFn,
     pub(super) rl_get_previous_history: RlCommandFn,
     pub(super) rl_get_next_history: RlCommandFn,
@@ -165,6 +179,17 @@ macro_rules! opt_sym_fn {
     };
 }
 
+unsafe fn resolve_prompt_swap() -> Option<PromptSwap> {
+    Some(PromptSwap {
+        set_prompt: sym_fn!(
+            c"rl_set_prompt",
+            unsafe extern "C" fn(*const c_char) -> c_int
+        ),
+        reset_line_state: sym_fn!(c"rl_reset_line_state", unsafe extern "C" fn() -> c_int),
+        clear_visible_line: sym_fn!(c"rl_clear_visible_line", unsafe extern "C" fn() -> c_int),
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe fn resolve_symbols() -> Option<Symbols> {
     Some(Symbols {
@@ -190,6 +215,11 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
         rl_pending_input: unsafe { lookup(c"rl_pending_input").map(<*mut c_void>::cast::<c_int>) },
         rl_outstream: sym_ptr!(c"rl_outstream", *mut libc::FILE),
         rl_screenwidth: sym_ptr!(c"_rl_screenwidth", c_int),
+        rl_screenheight: unsafe { lookup(c"_rl_screenheight").map(<*mut c_void>::cast::<c_int>) },
+        prompt_swap: unsafe { resolve_prompt_swap() },
+        rl_editing_mode: unsafe {
+            lookup(c"rl_editing_mode").map(|p| p.cast::<c_int>().cast_const())
+        },
         rl_insert_text: sym_fn!(
             c"rl_insert_text",
             unsafe extern "C" fn(*const c_char) -> c_int
@@ -241,6 +271,8 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
         rl_push_macro_input: opt_sym_fn!(c"rl_push_macro_input", unsafe extern "C" fn(*mut c_char)),
         rl_forward_char: sym_fn!(c"rl_forward_char", RlCommandFn),
         rl_forward_word: sym_fn!(c"rl_forward_word", RlCommandFn),
+        rl_beg_of_line: opt_sym_fn!(c"rl_beg_of_line", RlCommandFn),
+        rl_end_of_line: opt_sym_fn!(c"rl_end_of_line", RlCommandFn),
         rl_newline: sym_fn!(c"rl_newline", RlCommandFn),
         rl_get_previous_history: sym_fn!(c"rl_get_previous_history", RlCommandFn),
         rl_get_next_history: sym_fn!(c"rl_get_next_history", RlCommandFn),
@@ -702,6 +734,19 @@ impl Symbols {
     pub(super) fn is_self_insert(&self, func: RlCommandFn) -> bool {
         self.rl_insert
             .is_some_and(|ins| std::ptr::fn_addr_eq(func, ins))
+    }
+
+    /// Map Readline's own beginning/end-of-line commands to the line-aware motion Lumos applies
+    /// in multi-line buffers.
+    pub(super) fn line_edge_motion(&self, func: RlCommandFn) -> Option<super::keys::LineEdge> {
+        let is = |cand: Option<RlCommandFn>| cand.is_some_and(|c| std::ptr::fn_addr_eq(func, c));
+        if is(self.rl_beg_of_line) {
+            Some(super::keys::LineEdge::Start)
+        } else if is(self.rl_end_of_line) {
+            Some(super::keys::LineEdge::End)
+        } else {
+            None
+        }
     }
 
     pub(super) fn reset_last_func(&self) {

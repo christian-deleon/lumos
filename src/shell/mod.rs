@@ -16,12 +16,12 @@ pub use resolve::{
     resolve_command,
 };
 pub use scan::{
-    ControlKind, find_matching_paren, is_bracket_byte, is_chain_keyword, is_env_assignment,
-    is_escaped_at, is_glob, is_number, is_plain_subcommand_token, is_shell_keyword, is_url,
-    is_word_break, is_wrapper_command, redirect_expects_target, scan_ansi_c_quote,
-    scan_double_quote, scan_operator_or_redirect, scan_single_quote, scan_standalone_quoted,
-    scan_variable_ref, scan_word, unescape_backslashes, unquote_word, wrapper_bypasses_aliases,
-    wrapper_flag_takes_value,
+    ControlKind, HeredocDelimiter, find_matching_paren, heredoc_delimiter, is_bracket_byte,
+    is_chain_keyword, is_env_assignment, is_escaped_at, is_glob, is_number,
+    is_plain_subcommand_token, is_shell_keyword, is_url, is_word_break, is_wrapper_command,
+    redirect_expects_target, scan_ansi_c_quote, scan_double_quote, scan_operator_or_redirect,
+    scan_single_quote, scan_standalone_quoted, scan_variable_ref, scan_word, skip_heredoc_bodies,
+    unescape_backslashes, unquote_word, wrapper_bypasses_aliases, wrapper_flag_takes_value,
 };
 
 #[cfg(test)]
@@ -218,5 +218,89 @@ mod tests {
                 .map(|c| c.text.as_str()),
             Some("grep")
         );
+    }
+
+    fn commands(line: &str) -> Vec<String> {
+        parse(line)
+            .segments
+            .iter()
+            .filter_map(|s| s.command.as_ref().map(|c| c.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn parses_newlines_as_command_separators_and_skips_heredoc_bodies() {
+        assert_eq!(commands("k get pods\nk logs web"), vec!["k", "k"]);
+        assert_eq!(commands("{ k get pods; }"), vec!["k"]);
+        assert_eq!(
+            commands("cat <<EOF\nk is a letter\nEOF\necho done"),
+            vec!["cat", "echo"]
+        );
+        assert_eq!(
+            commands("cat <<-'END' > out\n\tk body\n\tEND\nls"),
+            vec!["cat", "ls"]
+        );
+        assert_eq!(commands("cat <<<here\nls"), vec!["cat", "ls"]);
+        assert_eq!(commands("ls\n# note\npwd"), vec!["ls", "pwd"]);
+        assert_eq!(parse("ls\n# note\npwd").comment_range, None);
+    }
+
+    #[test]
+    fn detects_commands_that_need_another_line() {
+        for line in [
+            "echo one \\",
+            "ls |",
+            "ls &&",
+            "ls ||",
+            "ls |\n",
+            "if true; then",
+            "if true; then\n  echo hi",
+            "for f in *; do",
+            "while true\ndo",
+            "case $x in",
+            "{ echo a",
+            "( cd /tmp",
+            "f() {",
+            "echo $(date",
+            "cat <(ls",
+            "echo 'open",
+            "cat <<EOF",
+            "cat <<EOF\nbody",
+            "cat <<EOF\nbody\nEOFX",
+        ] {
+            assert!(
+                parse(line).needs_continuation,
+                "{line:?} should need another line"
+            );
+        }
+
+        for line in [
+            "",
+            "echo one",
+            "ls\n",
+            "ls | wc -l",
+            "echo \\\\",
+            "echo one \\\n",
+            "echo hi # trailing \\",
+            "if true; then echo hi; fi",
+            "for f in *; do echo \"$f\"; done",
+            "case $x in\n  a) echo a;;\n  (b) echo b;;\nesac",
+            "{ echo a; }",
+            "(cd /tmp)",
+            "f() { echo; }",
+            "echo }",
+            "echo done fi esac",
+            "echo $(date)",
+            "cat <<EOF\nbody\nEOF",
+            "cat <<-EOF\n\tbody\n\tEOF\necho after",
+            "echo a <<< here",
+            "(( x << 2 ))",
+            "[[ a < b ]]",
+        ] {
+            assert!(
+                !parse(line).needs_continuation,
+                "{line:?} should be complete"
+            );
+        }
     }
 }

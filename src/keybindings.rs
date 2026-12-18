@@ -19,6 +19,7 @@ pub enum KeymapId {
 impl KeymapId {
     pub const ALL: &'static [Self] = &[Self::Emacs, Self::ViInsert, Self::ViCommand];
     pub const INSERT_MAPS: &'static [Self] = &[Self::Emacs, Self::ViInsert];
+    pub const EMACS_ONLY: &'static [Self] = &[Self::Emacs];
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -53,10 +54,13 @@ pub enum KeyAction {
     ToggleSudo,
     ExpandLine,
     TypoFix,
+    InsertNewline,
+    LineStart,
+    LineEnd,
 }
 
 impl KeyAction {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 14;
 
     pub const ALL: &'static [Self; Self::COUNT] = &[
         Self::AcceptSuggestion,
@@ -70,6 +74,9 @@ impl KeyAction {
         Self::ToggleSudo,
         Self::ExpandLine,
         Self::TypoFix,
+        Self::InsertNewline,
+        Self::LineStart,
+        Self::LineEnd,
     ];
 
     #[must_use]
@@ -86,6 +93,9 @@ impl KeyAction {
             Self::ToggleSudo => 8,
             Self::ExpandLine => 9,
             Self::TypoFix => 10,
+            Self::InsertNewline => 11,
+            Self::LineStart => 12,
+            Self::LineEnd => 13,
         }
     }
 
@@ -103,6 +113,9 @@ impl KeyAction {
             Self::ToggleSudo => "toggle_sudo",
             Self::ExpandLine => "expand_line",
             Self::TypoFix => "typo_fix",
+            Self::InsertNewline => "insert_newline",
+            Self::LineStart => "line_start",
+            Self::LineEnd => "line_end",
         }
     }
 
@@ -120,6 +133,9 @@ impl KeyAction {
             Self::ToggleSudo => &["Alt+S"],
             Self::ExpandLine => &["Alt+E"],
             Self::TypoFix => &["Alt+X"],
+            Self::InsertNewline => &["Alt+Enter"],
+            Self::LineStart => &["Home", "Ctrl+A"],
+            Self::LineEnd => &["Ctrl+E"],
         }
     }
 
@@ -137,6 +153,9 @@ impl KeyAction {
             Self::ToggleSudo => "\"Alt+S\"",
             Self::ExpandLine => "\"Alt+E\"",
             Self::TypoFix => "\"Alt+X\"",
+            Self::InsertNewline => "\"Alt+Enter\"",
+            Self::LineStart => "[\"Home\", \"Ctrl+A\"]",
+            Self::LineEnd => "\"Ctrl+E\"",
         }
     }
 
@@ -154,15 +173,23 @@ impl KeyAction {
             Self::ToggleSudo => "Toggle leading sudo on the current command",
             Self::ExpandLine => "Expand aliases, dot-paths, and abbreviations in place",
             Self::TypoFix => "Accept offline command or subcommand typo fix",
+            Self::InsertNewline => "Insert a newline without running the command",
+            Self::LineStart => "Move to start of the current line, then of the whole command",
+            Self::LineEnd => "Move to end of the current line, then of the whole command",
         }
     }
 
     #[must_use]
     pub const fn keymaps(self) -> &'static [KeymapId] {
         match self {
-            Self::AcceptSuggestion | Self::AcceptWord | Self::FuzzyNext | Self::FuzzyPrev => {
-                KeymapId::INSERT_MAPS
-            }
+            Self::AcceptSuggestion
+            | Self::AcceptWord
+            | Self::FuzzyNext
+            | Self::FuzzyPrev
+            | Self::LineStart
+            | Self::LineEnd => KeymapId::INSERT_MAPS,
+            // In vi-insert, Alt+Enter's bytes are `Esc Enter`: leave insert mode and run.
+            Self::InsertNewline => KeymapId::EMACS_ONLY,
             Self::HistoryUp
             | Self::HistoryDown
             | Self::HistoryPicker
@@ -185,7 +212,10 @@ impl KeyAction {
             | Self::AcceptWord
             | Self::HistoryUp
             | Self::HistoryDown
-            | Self::ExpandLine => true,
+            | Self::ExpandLine
+            | Self::InsertNewline
+            | Self::LineStart
+            | Self::LineEnd => true,
         }
     }
 }
@@ -318,6 +348,9 @@ struct RawKeybindingsConfig {
     toggle_sudo: Option<toml::Value>,
     expand_line: Option<toml::Value>,
     typo_fix: Option<toml::Value>,
+    insert_newline: Option<toml::Value>,
+    line_start: Option<toml::Value>,
+    line_end: Option<toml::Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -337,6 +370,9 @@ impl From<RawKeybindingsConfig> for KeybindingsConfig {
             (KeyAction::ToggleSudo, raw.toggle_sudo),
             (KeyAction::ExpandLine, raw.expand_line),
             (KeyAction::TypoFix, raw.typo_fix),
+            (KeyAction::InsertNewline, raw.insert_newline),
+            (KeyAction::LineStart, raw.line_start),
+            (KeyAction::LineEnd, raw.line_end),
         ];
 
         for (action, opt_val) in fields {
@@ -1329,9 +1365,29 @@ mod tests {
                 Some(BindingTarget::Action(KeyAction::FuzzyPrev))
             );
             assert_eq!(lookup(map, b"\t"), Some(BindingTarget::TabComplete));
+            for seq in [b"\x1b[H".as_slice(), b"\x1bOH", b"\x1b[1~", b"\x01"] {
+                assert_eq!(
+                    lookup(map, seq),
+                    Some(BindingTarget::Action(KeyAction::LineStart))
+                );
+            }
+            assert_eq!(
+                lookup(map, b"\x05"),
+                Some(BindingTarget::Action(KeyAction::LineEnd))
+            );
         }
 
+        // In vi mode `Esc Enter` (the same bytes as Alt+Enter) must still leave insert mode and run.
+        assert_eq!(
+            lookup(KeymapId::Emacs, b"\x1b\r"),
+            Some(BindingTarget::Action(KeyAction::InsertNewline))
+        );
+        assert_eq!(lookup(KeymapId::ViInsert, b"\x1b\r"), None);
+
         // Insert-only actions must not be bound in vi-command.
+        assert_eq!(lookup(KeymapId::ViCommand, b"\x1b\r"), None);
+        assert_eq!(lookup(KeymapId::ViCommand, b"\x01"), None);
+        assert_eq!(lookup(KeymapId::ViCommand, b"\x05"), None);
         assert_eq!(lookup(KeymapId::ViCommand, b"\x06"), None);
         assert_eq!(lookup(KeymapId::ViCommand, b"\x1bn"), None);
         assert_eq!(lookup(KeymapId::ViCommand, b"\t"), None);

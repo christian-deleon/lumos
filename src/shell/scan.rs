@@ -149,7 +149,7 @@ pub fn scan_operator_or_redirect(
                 Some((pos + 1, ControlKind::Operator))
             }
         }
-        b'(' => Some((pos + 1, ControlKind::Operator)),
+        b'\n' | b'(' => Some((pos + 1, ControlKind::Operator)),
         b')' => Some((pos + 1, ControlKind::CloseParen)),
         b'>' | b'<' => Some((scan_redir_tail(bytes, pos, end), ControlKind::Redirect)),
         _ => None,
@@ -175,7 +175,7 @@ fn scan_redir_tail(bytes: &[u8], pos: usize, limit: usize) -> usize {
     let mut end = pos + 1;
     if end < limit && bytes[end] == ch {
         end += 1;
-        if ch == b'<' && end < limit && bytes[end] == b'<' {
+        if ch == b'<' && end < limit && matches!(bytes[end], b'<' | b'-') {
             end += 1;
         }
     } else if end < limit && bytes[end] == b'&' {
@@ -185,6 +185,72 @@ fn scan_redir_tail(bytes: &[u8], pos: usize, limit: usize) -> usize {
         }
     }
     end
+}
+
+/// Delimiter of a here-document opened by `<<` or `<<-`; its body starts on the next line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeredocDelimiter {
+    pub word: String,
+    pub strip_tabs: bool,
+}
+
+/// Read the here-document delimiter after the redirect token `line[op_start..op_end]`, or `None`
+/// when that token is not `<<`/`<<-` (optionally fd-prefixed) or has no delimiter word yet.
+#[must_use]
+pub fn heredoc_delimiter(line: &str, op_start: usize, op_end: usize) -> Option<HeredocDelimiter> {
+    let strip_tabs = match line[op_start..op_end].trim_start_matches(|c: char| c.is_ascii_digit()) {
+        "<<" => false,
+        "<<-" => true,
+        _ => return None,
+    };
+    let bytes = line.as_bytes();
+    let mut pos = op_end;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let word_end = scan_word(bytes, pos, bytes.len(), None);
+    let word: String = line[pos..word_end]
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    (!word.is_empty()).then_some(HeredocDelimiter { word, strip_tabs })
+}
+
+/// Skip the here-document bodies that start at `start` (just after the newline ending their
+/// command line), returning the offset after the last terminator line, or `None` when a body
+/// runs to `end` without its terminator.
+#[must_use]
+pub fn skip_heredoc_bodies(
+    line: &str,
+    start: usize,
+    end: usize,
+    pending: &[HeredocDelimiter],
+) -> Option<usize> {
+    let mut pos = start;
+    for delim in pending {
+        loop {
+            if pos >= end {
+                return None;
+            }
+            let line_end = line[pos..end].find('\n').map_or(end, |i| pos + i);
+            let text = &line[pos..line_end];
+            let text = if delim.strip_tabs {
+                text.trim_start_matches('\t')
+            } else {
+                text
+            };
+            let next = (line_end + 1).min(end);
+            if text == delim.word {
+                pos = next;
+                break;
+            }
+            if line_end >= end {
+                return None;
+            }
+            pos = next;
+        }
+    }
+    Some(pos)
 }
 
 /// Scan a standalone single-, double-, or ANSI-C-quoted token that ends on a word break or `limit`.
@@ -490,7 +556,7 @@ pub fn wrapper_bypasses_aliases(word: &str) -> bool {
 pub fn is_chain_keyword(word: &str) -> bool {
     matches!(
         word,
-        "if" | "elif" | "else" | "then" | "while" | "until" | "do" | "!"
+        "if" | "elif" | "else" | "then" | "while" | "until" | "do" | "!" | "{"
     )
 }
 
@@ -499,16 +565,6 @@ pub fn is_chain_keyword(word: &str) -> bool {
 pub fn is_shell_keyword(word: &str) -> bool {
     matches!(
         word,
-        "fi" | "for"
-            | "in"
-            | "done"
-            | "case"
-            | "esac"
-            | "select"
-            | "function"
-            | "[["
-            | "]]"
-            | "{"
-            | "}"
+        "fi" | "for" | "in" | "done" | "case" | "esac" | "select" | "function" | "[[" | "]]" | "}"
     )
 }

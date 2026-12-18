@@ -34,6 +34,7 @@ history_picker = true
 sudo_toggle = true
 alias_remind = true
 typo_fix = true
+smart_enter = false        # opt-in: Enter adds a line while the command is unfinished
 
 [keybindings]
 accept_suggestion = ["Right", "End", "Ctrl+F"]
@@ -47,6 +48,11 @@ subcommand_tree = "Shift+Tab"
 toggle_sudo = "Alt+S"
 expand_line = "Alt+E"
 typo_fix = "Alt+X"
+insert_newline = "Alt+Enter"     # Emacs mode only: in vi mode these bytes are `Esc Enter`
+line_start = ["Home", "Ctrl+A"]
+line_end = "Ctrl+E"
+indent = "Tab"                   # indents in a line's leading spaces; otherwise completes
+run_now = []                     # extra keys that run at once like Ctrl+J, e.g. "Alt+R"
 
 [alias_expand]
 enabled = true
@@ -130,12 +136,17 @@ Every shortcut under `[keybindings]` accepts a single key string (`"Alt+G"`), an
 
 ## Opt-In Settings Disabled by Default
 
-Two features default to `false` to follow a conservative security posture out of the box and can be enabled at any time in `~/.config/lumos/config.toml` or via environment variables:
+Three features default to `false` to follow a conservative security posture out of the box and can be enabled at any time in `~/.config/lumos/config.toml` or via environment variables:
 
 - **`features.auto_probe` (default: `false`, env: `LUMOS_AUTO_PROBE`):** Disabled by default so Lumos never executes unfamiliar `$PATH` binaries with `--help` automatically while you type. Explicit `Shift+Tab` still discovers and caches a command's subcommand tree on demand. Enabling `auto_probe = true` pre-populates `~/.local/state/lumos/trees/*.tsv` in the background as soon as you type `<cmd> `, lighting up cold-start subcommand syntax highlighting, ghost suggestions, unseen-command fuzzy suggestions, and `Ctrl+R` catalog search before you press `Shift+Tab`. When enabled, background probing still restricts itself to root- or user-owned, non-world-writable compiled binaries (ELF/Mach-O) in absolute, non-world-writable `$PATH` directories, runs in an isolated `setsid` session with `/` as working directory and a 256 KiB output cap, and never runs as `root`.
   ```toml
   [features]
   auto_probe = true
+  ```
+- **`features.smart_enter` (default: `false`, env: `LUMOS_SMART_ENTER`):** Disabled by default so `Enter` always hands the command to Bash exactly as stock Readline does. When enabled, `Enter` inserts a new line instead whenever the command is unfinished—an unclosed quote, `$(`, `(`, `{`, `if`/`for`/`while`/`case` block, or here-document, or a trailing `|`, `&&`, `||`, or `\`—so every line stays editable in one buffer (with `↑`/`↓` moving between lines) rather than dropping to Bash's `PS2` continuation prompt. `Ctrl+J` always executes immediately, in case Lumos misjudges a command as unfinished; `[keybindings] run_now` adds more keys that do the same.
+  ```toml
+  [features]
+  smart_enter = true
   ```
 - **`history.dedup_bash_histfile` (default: `false`, env: `LUMOS_HISTORY_DEDUP_BASH_HISTFILE`):** Disabled by default so Lumos does not rewrite Bash's `~/.bash_history` file automatically on shell startup. Lumos's own SQLite `lumos.db` store maintains deduplicated command summaries alongside per-execution events, and `lumos dedup-history` remains available whenever you want to deduplicate `$HISTFILE` on demand.
 
@@ -162,6 +173,7 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 | `LUMOS_SUDO_TOGGLE`                   | `features.sudo_toggle`                                             |
 | `LUMOS_ALIAS_TIP`                     | `features.alias_remind`                                            |
 | `LUMOS_TYPO_FIX`                      | `features.typo_fix`                                                |
+| `LUMOS_SMART_ENTER`                   | `features.smart_enter`                                             |
 | `LUMOS_ALIAS_EXPAND`                  | `alias_expand.enabled`                                             |
 | `LUMOS_ALIAS_PREVIEW`                 | `alias_expand.preview`                                             |
 | `LUMOS_DOT_EXPAND`                    | `dot_expand.enabled`                                               |

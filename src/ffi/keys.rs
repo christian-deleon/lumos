@@ -10,7 +10,10 @@ use std::time::Instant;
 
 use crate::config::LumosConfig;
 use crate::db::{ExecutionRecord, resolve_actor_and_agent};
-use crate::edit::{find_alias_tip, toggle_sudo};
+use crate::edit::{
+    VerticalDir, find_alias_tip, indent_at, line_end_target, line_start_target, toggle_sudo,
+    vertical_move_target,
+};
 use crate::expand::expand_line;
 use crate::history::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
@@ -19,12 +22,13 @@ use crate::keybindings::{
     BindingPlan, BindingTarget, KeyAction, KeymapId, PlannedBinding, resolve_bindings,
 };
 use crate::render::{has_terminal_control_chars, sanitize_for_terminal};
+use crate::shell::parse as parse_shell;
 use crate::stats::now_epoch;
-use crate::suggest::next_suggestion_word;
+use crate::suggest::{next_suggestion_word, suggestion_start};
 use crate::typo::{TypoContext, suggest_typo_fix};
 
 use super::pickers::{on_history_picker, on_subcommand_tree};
-use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
+use super::redisplay::{end_multiline_hints, on_redisplay, suppress_ghost_and_redisplay};
 use super::state::{
     ActiveBinding, BindingRegistry, PendingExecution, RuntimeState, current_effective_config,
     effective_config, ensure_history_lines_cache, is_attached, lock_state, refresh_caches,
@@ -66,6 +70,11 @@ fn handler_for_target(sym: &Symbols, target: BindingTarget) -> RlCommandFn {
             KeyAction::ToggleSudo => on_toggle_sudo,
             KeyAction::ExpandLine => on_expand_line,
             KeyAction::TypoFix => on_typo_fix,
+            KeyAction::InsertNewline => on_insert_newline,
+            KeyAction::LineStart => on_line_start,
+            KeyAction::LineEnd => on_line_end,
+            KeyAction::Indent => on_indent,
+            KeyAction::RunNow => on_run_now,
         },
     }
 }
@@ -84,6 +93,11 @@ fn is_lumos_callback(func: RlCommandFn) -> bool {
         on_toggle_sudo,
         on_expand_line,
         on_typo_fix,
+        on_insert_newline,
+        on_line_start,
+        on_line_end,
+        on_indent,
+        on_run_now,
     ]
     .into_iter()
     .any(|cb| std::ptr::fn_addr_eq(func, cb))
@@ -234,6 +248,12 @@ pub(super) unsafe fn invoke_saved_fallback(
 
     match action {
         FallbackAction::Call(f, reset_complete) => {
+            if primary_prompt
+                && let Some(edge) = sym.line_edge_motion(f)
+                && move_to_line_edge(sym, edge)
+            {
+                return 0;
+            }
             if reset_complete {
                 sym.reset_last_func();
             }
@@ -245,6 +265,56 @@ pub(super) unsafe fn invoke_saved_fallback(
         }
         FallbackAction::Noop => 0,
     }
+}
+
+/// Indent in the leading blanks of a multi-line buffer's line. Elsewhere the key does what it did
+/// before Lumos bound it; on Tab that is completion (Readline's own for the picker).
+pub(super) unsafe extern "C" fn on_indent(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if is_attached()
+            && sym.is_primary_prompt()
+            && let Some((line, point)) = sym.current_buffer()
+            && let Some(indent) = indent_at(&line, point)
+            && let Ok(c_indent) = CString::new(indent)
+        {
+            (sym.rl_insert_text)(c_indent.as_ptr());
+            return 0;
+        }
+        let primary = is_attached() && sym.is_primary_prompt();
+        let on_tab = sym
+            .executing_key_context()
+            .is_some_and(|(_, raw_bytes)| raw_bytes == b"\t");
+        if !on_tab {
+            return invoke_saved_fallback(sym, count, key, None, primary);
+        }
+        let saved = if current_effective_config().features.tab_picker {
+            None
+        } else {
+            sym.executing_key_context()
+                .and_then(|key_ctx| lock_state().bindings.saved.get(&key_ctx).cloned())
+        };
+        let complete = match saved {
+            Some(SavedBinding::Func(f)) => f,
+            Some(SavedBinding::Macro(m)) => {
+                sym.push_macro(&m);
+                return 0;
+            }
+            Some(SavedBinding::Unbound) => return 0,
+            None => sym.rl_complete,
+        };
+        // Readline lists matches on a second Tab only when the previous key ran the completion
+        // function itself, so present the previous Tab as that function.
+        if let Some(last) = sym.rl_last_func
+            && (*last).is_some_and(|f| std::ptr::fn_addr_eq(f, on_indent as RlCommandFn))
+        {
+            *last = Some(complete);
+        }
+        complete(count, key)
+    }))
+    .unwrap_or(0)
 }
 
 pub(super) unsafe extern "C" fn on_accept_suggestion(count: c_int, key: c_int) -> c_int {
@@ -285,7 +355,7 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
         return false;
     };
     let cfg = current_effective_config();
-    if point != line.len() || !cfg.features.suggest {
+    if suggestion_start(&line, point).is_none() || !cfg.features.suggest {
         return false;
     }
     if line.is_empty() && !cfg.features.predict_next {
@@ -301,7 +371,7 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
                 if st.last_ghost.is_empty() {
                     st.last_ghost_line.clear();
                 } else {
-                    st.last_ghost_line.push_str(&word);
+                    st.last_ghost_line = format!("{}{word}{}", &line[..point], &line[point..]);
                 }
                 word
             } else {
@@ -391,6 +461,9 @@ pub(super) unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int
             return 0;
         };
         let primary = is_attached() && sym.is_primary_prompt();
+        if primary && move_vertically(sym, VerticalDir::Up) {
+            return 0;
+        }
         if !primary || !current_effective_config().features.history_search {
             return invoke_saved_fallback(
                 sym,
@@ -439,6 +512,9 @@ pub(super) unsafe extern "C" fn on_history_down(count: c_int, key: c_int) -> c_i
             return 0;
         };
         let primary = is_attached() && sym.is_primary_prompt();
+        if primary && move_vertically(sym, VerticalDir::Down) {
+            return 0;
+        }
         if !primary || !current_effective_config().features.history_search {
             return invoke_saved_fallback(sym, count, key, Some(sym.rl_get_next_history), primary);
         }
@@ -571,7 +647,97 @@ pub(super) unsafe extern "C" fn on_typo_fix(count: c_int, key: c_int) -> c_int {
     .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum LineEdge {
+    Start,
+    End,
+}
+
+fn set_point(sym: &Symbols, target: usize) -> bool {
+    let Ok(point) = c_int::try_from(target) else {
+        return false;
+    };
+    unsafe {
+        *sym.rl_point = point;
+    }
+    true
+}
+
+/// Line-aware Home/End inside a multi-line buffer; `false` leaves single-line buffers to Readline.
+fn move_to_line_edge(sym: &Symbols, edge: LineEdge) -> bool {
+    let Some((line, point)) = sym.current_buffer() else {
+        return false;
+    };
+    if !line.contains('\n') {
+        return false;
+    }
+    let target = match edge {
+        LineEdge::Start => line_start_target(&line, point),
+        LineEdge::End => line_end_target(&line, point),
+    };
+    set_point(sym, target)
+}
+
+fn move_vertically(sym: &Symbols, dir: VerticalDir) -> bool {
+    let Some((line, point)) = sym.current_buffer() else {
+        return false;
+    };
+    vertical_move_target(&line, point, dir).is_some_and(|target| set_point(sym, target))
+}
+
+pub(super) unsafe extern "C" fn on_insert_newline(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if !is_attached() || !sym.is_primary_prompt() {
+            return invoke_saved_fallback(sym, count, key, None, false);
+        }
+        (sym.rl_insert_text)(c"\n".as_ptr());
+        0
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_line_start(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let primary = is_attached() && sym.is_primary_prompt();
+        if primary && move_to_line_edge(sym, LineEdge::Start) {
+            return 0;
+        }
+        invoke_saved_fallback(sym, count, key, sym.rl_beg_of_line, primary)
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_line_end(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let primary = is_attached() && sym.is_primary_prompt();
+        if primary && move_to_line_edge(sym, LineEdge::End) {
+            return 0;
+        }
+        invoke_saved_fallback(sym, count, key, sym.rl_end_of_line, primary)
+    }))
+    .unwrap_or(0)
+}
+
 pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
+    accept_line(count, key, true)
+}
+
+pub(super) unsafe extern "C" fn on_run_now(count: c_int, key: c_int) -> c_int {
+    accept_line(count, key, false)
+}
+
+/// Expand and run the line; with `may_continue`, smart Enter first adds a line to an unfinished
+/// command instead.
+fn accept_line(count: c_int, key: c_int, may_continue: bool) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
@@ -585,6 +751,17 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
         }
         let cfg = current_effective_config();
         let raw_line_opt = sym.current_buffer().map(|(l, _)| l);
+        // Only Enter (`\r`) continues an unfinished command; Ctrl+J (`\n`) always runs it.
+        if may_continue
+            && key == c_int::from(b'\r')
+            && cfg.features.smart_enter
+            && raw_line_opt
+                .as_deref()
+                .is_some_and(|l| parse_shell(l).needs_continuation)
+        {
+            (sym.rl_insert_text)(c"\n".as_ptr());
+            return 0;
+        }
         let live_aliases = sym.collect_aliases_map();
 
         let (line_opt, mut expanded_alias) =
@@ -606,6 +783,7 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
         {
             expanded_alias = true;
         }
+        end_multiline_hints();
         suppress_ghost_and_redisplay();
 
         let tip = compute_alias_tip(&cfg, expanded_alias, line_opt.as_deref(), &live_aliases);

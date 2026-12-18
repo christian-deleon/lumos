@@ -86,6 +86,35 @@ fn expect_out(master: &mut fs::File, transcript: &mut String, needle: &str) {
     panic!("timed out waiting for {needle:?} in PTY transcript:\n{transcript}");
 }
 
+/// Wait for `output`, then for `prompt` after it: running a multi-line command reprints the
+/// prompt row ahead of the output, so that earlier copy must not count as the next prompt.
+fn expect_prompt_after(master: &mut fs::File, transcript: &mut String, output: &str, prompt: &str) {
+    expect_out(master, transcript, output);
+    let end = transcript.find(output).expect("output present") + output.len();
+    transcript.drain(..end);
+    expect_out(master, transcript, prompt);
+}
+
+/// Read whatever output is pending until the PTY has been quiet for 100ms.
+fn drain_pending(master: &mut fs::File, transcript: &mut String) {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(master);
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&raw mut pfd, 1, 100) } <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            return;
+        }
+        match master.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => transcript.push_str(&String::from_utf8_lossy(&buf[..n])),
+        }
+    }
+}
+
 fn spawn_pty_bash(bash: &Path, rc: &Path, home: &Path) -> (fs::File, std::process::Child) {
     let mut master_fd: libc::c_int = 0;
     let mut slave_fd: libc::c_int = 0;
@@ -261,7 +290,7 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
              enable -f '{}' lumos\n\
              lumos init\n\
              lumos status\n\
-             bind -q complete\n",
+             bind -q menu-complete\n",
             tmp.path().join("empty_history").display(),
             state_dir.display(),
             lib.display()
@@ -273,8 +302,12 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     let mut transcript = String::new();
 
     expect_out(&mut master, &mut transcript, "frecency=true");
-    expect_out(&mut master, &mut transcript, "complete can be invoked via");
-    expect_out(&mut master, &mut transcript, "\\C-i");
+    // Lumos takes Tab over from the user's `menu-complete` so it can indent or open the picker.
+    expect_out(
+        &mut master,
+        &mut transcript,
+        "menu-complete is not bound to any keys",
+    );
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     // Cold-start command fallback: `print` -> `f` (`printf` builtin).
@@ -554,6 +587,123 @@ fn sigwinch_resize_redraws_multiline_prompt_in_place_without_extra_lines() {
     );
 
     let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn multiline_buffers_move_below_the_prompt_row_which_shows_key_hints_until_the_command_runs() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rc = tmp.path().join("bashrc_ml_prompt");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='MLP> '\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "MLP> ");
+
+    // 1. A second line moves the buffer below a prompt row that names the mode and its keys.
+    transcript.clear();
+    master.write_all(b"echo aa\x1b\r").expect("alt+enter");
+    expect_out(&mut master, &mut transcript, "Alt+Enter new line");
+    assert!(
+        transcript.contains("MLP>  \x1b[38;5;242m[multi-line] Enter run"),
+        "expected hints on the prompt row; got: {transcript:?}"
+    );
+
+    // 2. Joining the lines again restores the original prompt with the buffer beside it.
+    transcript.clear();
+    master.write_all(b"echo bb\x01\x7f").expect("join lines");
+    expect_out(&mut master, &mut transcript, "MLP> echo aaecho bb");
+
+    // 3. Running a multi-line command keeps the layout but drops the hints from the scrollback.
+    master.write_all(b"\x1b\r").expect("split again");
+    expect_out(&mut master, &mut transcript, "[multi-line]");
+    transcript.clear();
+    master.write_all(b"\r").expect("run");
+    expect_out(&mut master, &mut transcript, "aa\r\nbb\r\n");
+    let output_at = transcript.find("aa\r\nbb").expect("output");
+    let before_output = &transcript[..output_at];
+    assert!(
+        before_output.contains("MLP> \r\n") && !before_output.contains("[multi-line]"),
+        "expected the hint-free prompt row before the output; got: {transcript:?}"
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn sigwinch_resize_redraws_a_multiline_buffer_from_its_first_row() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rc = tmp.path().join("bashrc_sigwinch_ml");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='WML> '\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "WML> ");
+    master
+        .write_all(b"echo first_row\x1b\recho second_row")
+        .expect("type two lines");
+    expect_out(&mut master, &mut transcript, "second_row");
+    std::thread::sleep(Duration::from_millis(300));
+    drain_pending(&mut master, &mut transcript);
+
+    transcript.clear();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&master);
+    let ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+    let tiocswinsz = libc::TIOCSWINSZ as _;
+    assert_eq!(unsafe { libc::ioctl(fd, tiocswinsz, &raw const ws) }, 0);
+    let pgid = i32::try_from(child.id()).expect("child pid fits i32");
+    assert_eq!(unsafe { libc::kill(-pgid, libc::SIGWINCH) }, 0);
+
+    expect_out(&mut master, &mut transcript, "second_row");
+    // The cursor sits on the second row; repainting without first moving up one row leaves the
+    // old first row on screen above the new one.
+    let first_row_at = transcript.find("first_row").expect("first row redrawn");
+    let before = &transcript[..first_row_at];
+    assert!(
+        before.contains("\x1b[1A") || before.contains("\x1b[A"),
+        "resize must move up to the first row before redrawing; got: {transcript:?}"
+    );
+
+    let _ = master.write_all(b"\x03exit\r");
     drop(master);
     let _ = child.kill();
     let _ = child.wait();
@@ -2445,6 +2595,270 @@ fn configurable_keybindings_remap_disable_auto_reload_warn_and_restore_cleanly()
         "menu-complete can be invoked via \"\\C-i\"",
     );
     expect_out(&mut master, &mut t, "KB> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn bracketed_multiline_paste_returns_to_prompt_and_runs_every_line() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+
+    let rc = tmp.path().join("bashrc_paste");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='PASTE_PROMPT> '\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             bind 'set enable-bracketed-paste on'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "PASTE_PROMPT> ");
+
+    transcript.clear();
+    master
+        .write_all(b"\x1b[200~echo paste_one \\\n  paste_two\necho paste_three\n\x1b[201~")
+        .expect("bracketed paste");
+    master.write_all(b"\r").expect("enter");
+    expect_out(&mut master, &mut transcript, "paste_one paste_two\r\n");
+    expect_out(&mut master, &mut transcript, "paste_three\r\n");
+    expect_out(&mut master, &mut transcript, "PASTE_PROMPT> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn multiline_buffer_edits_with_alt_enter_up_down_home_and_end() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+
+    let rc = tmp.path().join("bashrc_multiline");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='ML_PROMPT> '\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "ML_PROMPT> ");
+
+    // Up moves from line 2 to the end of line 1 instead of recalling history.
+    transcript.clear();
+    master
+        .write_all(b"echo one\x1b\recho two\x1b[A$((1+1))\r")
+        .expect("Alt+Enter then Up");
+    expect_out(&mut master, &mut transcript, "one2\r\n");
+    expect_prompt_after(&mut master, &mut transcript, "two\r\n", "ML_PROMPT> ");
+
+    // Home jumps to the start of the current line only.
+    transcript.clear();
+    master
+        .write_all(b"echo p1\x1b\recho q1\x1b[Hecho R$((40+2))_\r")
+        .expect("Home on line 2");
+    expect_out(&mut master, &mut transcript, "p1\r\n");
+    expect_prompt_after(
+        &mut master,
+        &mut transcript,
+        "R42_echo q1\r\n",
+        "ML_PROMPT> ",
+    );
+
+    // End (no ghost to accept) stops at the end of line 1, not the end of the buffer.
+    transcript.clear();
+    master
+        .write_all(b"echo e1\x1b\recho e2\x1b[A\x01\x1b[F$((2+3))\r")
+        .expect("Up, Ctrl+A, End on line 1");
+    expect_out(&mut master, &mut transcript, "e15\r\n");
+    expect_prompt_after(&mut master, &mut transcript, "e2\r\n", "ML_PROMPT> ");
+
+    // Down keeps the column when moving back to line 2.
+    transcript.clear();
+    master
+        .write_all(b"echo d1\x1b\recho d2\x1b[A\x01\x1b[Becho D$((3+4))_;\r")
+        .expect("Up, Ctrl+A, Down");
+    expect_out(&mut master, &mut transcript, "d1\r\n");
+    expect_out(&mut master, &mut transcript, "D7_\r\n");
+    expect_prompt_after(&mut master, &mut transcript, "d2\r\n", "ML_PROMPT> ");
+
+    // Up on an empty prompt recalls the whole multi-line command; the next Up edits line 1.
+    transcript.clear();
+    master
+        .write_all(b"\x1b[A\x1b[A$((8+1))\r")
+        .expect("recall multi-line history and edit line 1");
+    expect_out(&mut master, &mut transcript, "d19\r\n");
+    expect_prompt_after(&mut master, &mut transcript, "D7_\r\n", "ML_PROMPT> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn multiline_lines_indent_with_tab_and_get_history_ghosts_from_the_line_being_typed() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hist = tmp.path().join("history");
+    fs::write(&hist, "echo mid_line_ghost_target\n").expect("seed history");
+    let rc = tmp.path().join("bashrc_ml_tab");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='MT_PROMPT> '\n\
+             HISTFILE='{}'\n\
+             history -r\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            hist.display(),
+            tmp.path().join("state").display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "MT_PROMPT> ");
+
+    // 1. Tab at the start of a line indents it, even inside an open quote.
+    transcript.clear();
+    master
+        .write_all(b"printf '%s|' \"a\x1b\r\tb\"\r")
+        .expect("indent second line");
+    expect_prompt_after(&mut master, &mut transcript, "a\r\n  b|", "MT_PROMPT> ");
+
+    // 2. On the second line of a loop, history suggests from what that line holds, and Right
+    //    accepts it there.
+    transcript.clear();
+    master
+        .write_all(b"for i in 1; do\x1b\r\techo mid_")
+        .expect("type loop body");
+    expect_out(&mut master, &mut transcript, "line_ghost_target");
+    master
+        .write_all(b"\x1b[C\x1b\rdone\r")
+        .expect("accept ghost and run");
+    expect_prompt_after(
+        &mut master,
+        &mut transcript,
+        "\rmid_line_ghost_target\r\n",
+        "MT_PROMPT> ",
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn smart_enter_keeps_unfinished_commands_editable_and_ctrl_j_runs_anyway() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+
+    let config = tmp.path().join("config.toml");
+    fs::write(&config, "[keybindings]\nrun_now = \"Alt+R\"\n").expect("write config");
+    let rc = tmp.path().join("bashrc_smart_enter");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='SE_PROMPT> '\n\
+             PS2='SE_MORE> '\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             export LUMOS_CONFIG='{}'\n\
+             LUMOS_SMART_ENTER=1\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            state_dir.display(),
+            config.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "SE_PROMPT> ");
+
+    // Enter inside an open loop adds lines instead of handing Bash an incomplete command.
+    transcript.clear();
+    master
+        .write_all(b"for i in 1 2; do\recho it$((i*10))\rdone\r")
+        .expect("type loop with Enter");
+    expect_out(&mut master, &mut transcript, "it10\r\n");
+    expect_prompt_after(&mut master, &mut transcript, "it20\r\n", "SE_PROMPT> ");
+    assert!(
+        !transcript.contains("SE_MORE> "),
+        "smart Enter fell through to Bash's PS2 continuation:\n{transcript}"
+    );
+
+    // Ctrl+J submits unconditionally, so Bash takes over with its own PS2 prompt.
+    transcript.clear();
+    master
+        .write_all(b"if true; then\n")
+        .expect("Ctrl+J on unfinished if");
+    expect_out(&mut master, &mut transcript, "SE_MORE> ");
+    master
+        .write_all(b"echo forced_$((6*7)); fi\r")
+        .expect("finish if at PS2");
+    expect_prompt_after(&mut master, &mut transcript, "forced_42\r\n", "SE_PROMPT> ");
+
+    // A configured `run_now` key does the same as Ctrl+J.
+    transcript.clear();
+    master
+        .write_all(b"if true; then\x1br")
+        .expect("run_now on unfinished if");
+    expect_out(&mut master, &mut transcript, "SE_MORE> ");
+    master
+        .write_all(b"echo via_run_now; fi\r")
+        .expect("finish if at PS2");
+    expect_prompt_after(
+        &mut master,
+        &mut transcript,
+        "via_run_now\r\n",
+        "SE_PROMPT> ",
+    );
 
     let _ = master.write_all(b"exit\r");
     drop(master);

@@ -29,6 +29,7 @@ use super::help_probe::{
     tree_entry_to_picker_item,
 };
 use super::keys::invoke_saved_fallback;
+use super::redisplay::redraw_prompt_in_place;
 use super::state::{
     LiveEnv, RuntimeState, current_effective_config, is_attached, lock_state, refresh_caches,
     refresh_catalog_cache, sync_hot_cache_from_db,
@@ -102,7 +103,7 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             lock_state().clear_suggestions();
         }
 
-        let _ = (sym.rl_forced_update_display)();
+        redraw_prompt_in_place(sym);
         0
     }))
     .unwrap_or(0)
@@ -567,7 +568,7 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(count: c_int, key: c_int) -> 
             }
         }
 
-        let _ = (sym.rl_forced_update_display)();
+        redraw_prompt_in_place(sym);
         0
     }))
     .unwrap_or(0)
@@ -685,7 +686,7 @@ pub(super) unsafe extern "C" fn on_display_matches(
             *last_func = None;
         }
 
-        let _ = (sym.rl_forced_update_display)();
+        redraw_prompt_in_place(sym);
     }));
 }
 

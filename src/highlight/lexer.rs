@@ -4,11 +4,12 @@ use std::ops::Range;
 
 use super::{CommandKind, HighlightEnv, Span, Style};
 use crate::shell::{
-    ControlKind, find_matching_paren, is_bracket_byte, is_chain_keyword, is_env_assignment,
-    is_escaped_at, is_glob, is_number, is_plain_subcommand_token, is_shell_keyword, is_url,
-    is_wrapper_command, redirect_expects_target, resolve_alias_target, scan_ansi_c_quote,
-    scan_double_quote, scan_operator_or_redirect, scan_single_quote, scan_standalone_quoted,
-    scan_variable_ref, scan_word, unescape_backslashes, wrapper_flag_takes_value,
+    ControlKind, HeredocDelimiter, find_matching_paren, heredoc_delimiter, is_bracket_byte,
+    is_chain_keyword, is_env_assignment, is_escaped_at, is_glob, is_number,
+    is_plain_subcommand_token, is_shell_keyword, is_url, is_wrapper_command,
+    redirect_expects_target, resolve_alias_target, scan_ansi_c_quote, scan_double_quote,
+    scan_operator_or_redirect, scan_single_quote, scan_standalone_quoted, scan_variable_ref,
+    scan_word, skip_heredoc_bodies, unescape_backslashes, wrapper_flag_takes_value,
 };
 
 const MAX_NESTING_DEPTH: u8 = 8;
@@ -95,31 +96,14 @@ impl<'a> Lexer<'a> {
         let mut active_wrapper: Option<&'a str> = None;
         let mut wrapper_expects_value = false;
         let mut seg_cmd = SegmentCmd::default();
+        let mut pending_heredocs = Vec::new();
 
         while pos < end {
             let b = bytes[pos];
 
-            if matches!(b, b' ' | b'\t') {
-                let start = pos;
-                while pos < end && matches!(bytes[pos], b' ' | b'\t') {
-                    pos += 1;
-                }
-                self.spans.push(Span {
-                    range: start..pos,
-                    style: Style::Plain,
-                });
+            if let Some(next) = self.emit_blanks_or_comment(pos, range.start, end) {
+                pos = next;
                 continue;
-            }
-
-            if b == b'#'
-                && (pos == range.start
-                    || matches!(bytes[pos - 1], b' ' | b'\t' | b';' | b'|' | b'&' | b'('))
-            {
-                self.spans.push(Span {
-                    range: pos..end,
-                    style: Style::Comment,
-                });
-                break;
             }
 
             // Process substitution `<(...)` / `>(...)`.
@@ -143,6 +127,11 @@ impl<'a> Lexer<'a> {
                     range: pos..op_end,
                     style,
                 });
+                if kind == ControlKind::Redirect
+                    && let Some(delim) = heredoc_delimiter(self.line, pos, op_end)
+                {
+                    pending_heredocs.push(delim);
+                }
                 if kind.resets_command() {
                     expect_cmd = true;
                     active_wrapper = None;
@@ -152,7 +141,11 @@ impl<'a> Lexer<'a> {
                     seg_cmd.prev_was_bare_flag = false;
                     seg_cmd.expect_redir_target = redirect_expects_target(&self.line[pos..op_end]);
                 }
-                pos = op_end;
+                pos = if b == b'\n' && !pending_heredocs.is_empty() {
+                    self.emit_heredoc_bodies(op_end, end, &mut pending_heredocs)
+                } else {
+                    op_end
+                };
                 continue;
             }
 
@@ -186,6 +179,58 @@ impl<'a> Lexer<'a> {
                 self.highlight_argument_position(start..pos, depth, &mut seg_cmd);
             }
         }
+    }
+
+    /// Emit a run of blanks, or a `#` comment up to the next newline, starting at `pos`.
+    fn emit_blanks_or_comment(
+        &mut self,
+        pos: usize,
+        range_start: usize,
+        end: usize,
+    ) -> Option<usize> {
+        let bytes = self.line.as_bytes();
+        let (span_end, style) = if matches!(bytes[pos], b' ' | b'\t') {
+            let blanks = bytes[pos..end]
+                .iter()
+                .take_while(|&&b| matches!(b, b' ' | b'\t'))
+                .count();
+            (pos + blanks, Style::Plain)
+        } else if bytes[pos] == b'#'
+            && (pos == range_start
+                || matches!(
+                    bytes[pos - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'('
+                ))
+        {
+            let comment_end = self.line[pos..end].find('\n').map_or(end, |rel| pos + rel);
+            (comment_end, Style::Comment)
+        } else {
+            return None;
+        };
+        self.spans.push(Span {
+            range: pos..span_end,
+            style,
+        });
+        Some(span_end)
+    }
+
+    /// Style the here-document bodies starting at `start` as string text and return where
+    /// command text resumes.
+    fn emit_heredoc_bodies(
+        &mut self,
+        start: usize,
+        end: usize,
+        pending: &mut Vec<HeredocDelimiter>,
+    ) -> usize {
+        let body_end = skip_heredoc_bodies(self.line, start, end, pending).unwrap_or(end);
+        pending.clear();
+        if body_end > start {
+            self.spans.push(Span {
+                range: start..body_end,
+                style: Style::String,
+            });
+        }
+        body_end
     }
 
     fn highlight_command_position(

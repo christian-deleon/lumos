@@ -5,36 +5,42 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::config::LumosConfig;
 use crate::expand::preview_alias_expand;
 use crate::highlight::highlight_line;
+use crate::keybindings::KeyAction;
 use crate::render::{
-    FrameParams, compose_frame, has_terminal_control_chars, prompt_last_line_cols,
-    sanitize_for_terminal,
+    FrameParams, MultilineHint, compose_frame, has_terminal_control_chars, multiline_prompt,
+    prompt_last_line_cols, sanitize_for_terminal,
 };
 use crate::stats::now_epoch;
 use crate::suggest::{
     FuzzySuggestContext, PredictContext, SuggestContext, predict_next_command, suggest_fuzzy,
-    suggest_ghost,
+    suggest_ghost, suggestion_start,
 };
 use crate::typo::{TypoContext, suggest_typo_fix};
 
 use super::keys::sync_readline_bindings;
 use super::state::{
-    LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, is_attached, lock_state,
-    maybe_trigger_background_probe, refresh_aliases_map, refresh_caches, refresh_effective_config,
-    reload_config, sync_hot_cache_from_db, sync_scoped_suggest_cache, try_lock_state,
+    LiveEnv, MultilinePrompt, RuntimeState, effective_config, ensure_history_lines_cache,
+    is_attached, lock_state, maybe_trigger_background_probe, refresh_aliases_map, refresh_caches,
+    refresh_effective_config, reload_config, sync_hot_cache_from_db, sync_scoped_suggest_cache,
+    try_lock_state,
 };
 use super::symbols::{
-    RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
-    RL_STATE_REDISPLAYING, RL_STATE_SEARCH, RL_STATE_SIGHANDLER, RL_STATE_VIMOTION, Symbols,
-    has_pending_input, is_effective_root, no_color_enabled, shell_var, symbols, term_is_dumb,
-    term_is_linux,
+    PromptSwap, RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG,
+    RL_STATE_READSTR, RL_STATE_REDISPLAYING, RL_STATE_SEARCH, RL_STATE_SIGHANDLER,
+    RL_STATE_VIMOTION, Symbols, has_pending_input, is_effective_root, no_color_enabled, shell_var,
+    symbols, term_is_dumb, term_is_linux,
 };
 
 static IN_SIGWINCH_REDISPLAY: AtomicBool = AtomicBool::new(false);
+/// Cursor row within Readline's display after the last redraw. `rl_resize_terminal` zeroes
+/// Readline's own copy before calling a custom redisplay function, so a resize redraw needs this
+/// to find the first row again.
+static LAST_CURSOR_ROW: AtomicI32 = AtomicI32::new(0);
 
 struct SigwinchGuard;
 
@@ -83,7 +89,13 @@ pub(super) unsafe extern "C" fn on_redisplay() {
             if use_sync && !outstream.is_null() {
                 let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
             }
+            let row = LAST_CURSOR_ROW.load(Ordering::SeqCst);
+            if row > 0 && !outstream.is_null() {
+                let up = format!("\x1b[{row}A\r\x1b[J");
+                let _ = libc::fwrite(up.as_ptr().cast(), 1, up.len(), outstream);
+            }
             after_sigwinch();
+            record_cursor_row(sym);
             if !outstream.is_null() {
                 if use_sync {
                     let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
@@ -101,6 +113,10 @@ pub(super) unsafe extern "C" fn on_redisplay() {
             let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
         }
 
+        if !in_sigwinch && should_overpaint(sym, false) {
+            sync_multiline_prompt(sym, outstream);
+        }
+
         (sym.rl_redisplay)();
 
         if should_overpaint(sym, in_sigwinch)
@@ -108,6 +124,7 @@ pub(super) unsafe extern "C" fn on_redisplay() {
         {
             paint_overlay(sym, outstream, &line, cursor_byte);
         }
+        record_cursor_row(sym);
 
         if !outstream.is_null() && !in_sigwinch {
             if use_sync {
@@ -116,6 +133,131 @@ pub(super) unsafe extern "C" fn on_redisplay() {
             let _ = libc::fflush(outstream);
         }
     }));
+}
+
+fn record_cursor_row(sym: &Symbols) {
+    if let Some(ptr) = sym.rl_last_v_pos {
+        LAST_CURSOR_ROW.store(unsafe { *ptr }, Ordering::SeqCst);
+    }
+}
+
+/// Drop the key hints from the multi-line prompt before the command runs, so the scrollback keeps
+/// the aligned layout without them.
+pub(super) fn end_multiline_hints() {
+    if let Some(mp) = lock_state().multiline_prompt.as_mut() {
+        mp.hints = false;
+    }
+}
+
+/// While the buffer spans several lines, give Readline a prompt that ends with a newline (key
+/// hints on the prompt row) so every buffer line starts at column 0; restore the original prompt
+/// once the buffer is back to one line. Must run before `rl_redisplay`, while Readline's record of
+/// the screen still matches what is drawn.
+unsafe fn sync_multiline_prompt(sym: &Symbols, outstream: *mut libc::FILE) {
+    let Some(swap) = sym.prompt_swap.as_ref() else {
+        return;
+    };
+    let prompt_ptr = unsafe { *sym.rl_prompt };
+    if prompt_ptr.is_null() || outstream.is_null() {
+        return;
+    }
+    let Some((line, _)) = sym.current_buffer() else {
+        return;
+    };
+    let Some(mut st) = try_lock_state() else {
+        return;
+    };
+    let current = unsafe { CStr::from_ptr(prompt_ptr) }
+        .to_string_lossy()
+        .into_owned();
+    if st
+        .multiline_prompt
+        .as_ref()
+        .is_some_and(|mp| mp.shown != current)
+    {
+        st.multiline_prompt = None;
+    }
+    let multiline = line.contains('\n');
+    if !multiline && st.multiline_prompt.is_none() {
+        return;
+    }
+
+    let original = st
+        .multiline_prompt
+        .as_ref()
+        .map_or_else(|| current.clone(), |mp| mp.original.clone());
+    let hints = st.multiline_prompt.as_ref().is_none_or(|mp| mp.hints);
+    let target = if multiline {
+        let cfg = effective_config(&st);
+        let emacs = sym.rl_editing_mode.is_none_or(|mode| unsafe { *mode } == 1);
+        let plan = st.bindings.applied_plan.as_ref();
+        let label = |action| plan.and_then(|p| p.display_label(action));
+        let hint = MultilineHint {
+            insert_newline: label(KeyAction::InsertNewline).filter(|_| emacs),
+            indent: label(KeyAction::Indent),
+            switch_lines: label(KeyAction::HistoryUp).zip(label(KeyAction::HistoryDown)),
+            smart_enter: cfg.features.smart_enter,
+            sgr: if no_color_enabled() {
+                None
+            } else {
+                Some(cfg.colors.ghost.as_deref().unwrap_or("2"))
+            },
+        };
+        let width = usize::try_from(unsafe { (*sym.rl_screenwidth).max(0) }).unwrap_or(80);
+        multiline_prompt(&original, hints.then_some(&hint), width)
+    } else {
+        original.clone()
+    };
+    if target == current {
+        return;
+    }
+    let Ok(c_target) = CString::new(target.as_str()) else {
+        return;
+    };
+
+    unsafe {
+        rewind_to_prompt_top(swap, outstream, &current);
+        (swap.set_prompt)(c_target.as_ptr());
+        (swap.reset_line_state)();
+    }
+    st.multiline_prompt = multiline.then_some(MultilinePrompt {
+        original,
+        shown: target,
+        hints,
+    });
+}
+
+/// Erase the buffer and the prompt, header rows included, leaving the cursor at column 0 of the
+/// prompt's first row: a full redisplay prints every prompt row again, so starting lower repeats
+/// the header. Readline must still believe its last drawing is on screen.
+unsafe fn rewind_to_prompt_top(swap: &PromptSwap, outstream: *mut libc::FILE, prompt: &str) {
+    unsafe { (swap.clear_visible_line)() };
+    let header_rows = prompt.matches('\n').count();
+    let rewind = if header_rows > 0 {
+        format!("\x1b[{header_rows}A\r\x1b[J")
+    } else {
+        "\r\x1b[J".to_string()
+    };
+    unsafe {
+        let _ = libc::fwrite(rewind.as_ptr().cast(), 1, rewind.len(), outstream);
+    }
+}
+
+/// Redraw the prompt and buffer in place after an inline picker has returned the cursor to the
+/// row Readline left it on.
+pub(super) fn redraw_prompt_in_place(sym: &Symbols) {
+    unsafe {
+        let outstream = *sym.rl_outstream;
+        let prompt_ptr = *sym.rl_prompt;
+        if let Some(swap) = sym.prompt_swap.as_ref()
+            && !outstream.is_null()
+            && !prompt_ptr.is_null()
+        {
+            let prompt = CStr::from_ptr(prompt_ptr).to_string_lossy();
+            rewind_to_prompt_top(swap, outstream, &prompt);
+        }
+        let _ = (sym.rl_forced_update_display)();
+    }
 }
 
 unsafe fn is_sigwinch_redisplay(sym: &Symbols) -> bool {
@@ -342,11 +484,16 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
 
     let prompt_cols = prompt_last_line_cols(&active_prompt_text(sym));
     let screen_width = usize::try_from(unsafe { (*sym.rl_screenwidth).max(0) }).unwrap_or(80);
+    let screen_height = sym
+        .rl_screenheight
+        .and_then(|ptr| usize::try_from(unsafe { *ptr }).ok())
+        .filter(|&rows| rows > 0);
 
     if (!line.is_empty() || display_ghost.is_some() || prev_had_ghost)
         && let Some(frame) = compose_frame(&FrameParams {
             prompt_cols,
             screen_width,
+            screen_height,
             line,
             cursor_byte,
             spans: &spans,
@@ -481,7 +628,13 @@ fn compute_display_ghost(
         };
 
     let mut history_synced = false;
-    let ghost_opt = if preview_opt.is_none() && want_ghost && at_eol {
+    let suggest_from = (!line.is_empty())
+        .then(|| suggestion_start(line, cursor_byte))
+        .flatten();
+    let ghost_opt = if preview_opt.is_none()
+        && want_ghost
+        && let Some(start) = suggest_from
+    {
         ensure_history_lines_cache(sym, st, cfg);
         history_synced = true;
         let now = now_epoch();
@@ -492,8 +645,8 @@ fn compute_display_ghost(
         }
         let hist_refs: Vec<&str> = st.history_lines_cache.iter().map(String::as_str).collect();
         suggest_ghost(&SuggestContext {
-            line,
-            cursor_byte,
+            line: &line[start..cursor_byte],
+            cursor_byte: cursor_byte - start,
             history: &hist_refs,
             stats: want_frecency.then_some(&st.stats),
             outcomes: Some(st.stats.outcomes()),
@@ -584,6 +737,8 @@ fn compute_display_ghost(
         && want_ghost
         && cfg.features.fuzzy_suggest
         && at_eol
+        // An accepted fuzzy match replaces the whole buffer, which would discard the other lines.
+        && !line.contains('\n')
     {
         if st.fuzzy_query != line {
             if !history_synced {

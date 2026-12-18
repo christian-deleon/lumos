@@ -261,6 +261,16 @@ pub(super) struct RuntimeState {
     pub(super) typo_query: String,
     pub(super) typo_suggestion: Option<String>,
     pub(super) post_fail_typo_fix: Option<String>,
+    pub(super) multiline_prompt: Option<MultilinePrompt>,
+}
+
+/// Prompt Lumos swapped in while the buffer spans several lines.
+pub(super) struct MultilinePrompt {
+    /// The prompt Bash passed to Readline, restored once the buffer is back to one line.
+    pub(super) original: String,
+    /// The prompt currently set; any other prompt means Bash has started a new command.
+    pub(super) shown: String,
+    pub(super) hints: bool,
 }
 
 impl RuntimeState {

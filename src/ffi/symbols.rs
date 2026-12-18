@@ -87,6 +87,8 @@ pub(super) struct Symbols {
     pub(super) rl_screenheight: Option<*mut c_int>,
     pub(super) prompt_swap: Option<PromptSwap>,
     pub(super) rl_editing_mode: Option<*const c_int>,
+    /// Screen row of the cursor within Readline's display; row 0 is the prompt's last row.
+    pub(super) rl_last_v_pos: Option<*const c_int>,
     pub(super) rl_insert_text: unsafe extern "C" fn(*const c_char) -> c_int,
     pub(super) rl_delete_text: unsafe extern "C" fn(c_int, c_int) -> c_int,
     pub(super) rl_replace_line: unsafe extern "C" fn(*const c_char, c_int),
@@ -217,6 +219,7 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
         rl_screenwidth: sym_ptr!(c"_rl_screenwidth", c_int),
         rl_screenheight: unsafe { lookup(c"_rl_screenheight").map(<*mut c_void>::cast::<c_int>) },
         prompt_swap: unsafe { resolve_prompt_swap() },
+        rl_last_v_pos: unsafe { lookup(c"_rl_last_v_pos").map(|p| p.cast::<c_int>().cast_const()) },
         rl_editing_mode: unsafe {
             lookup(c"rl_editing_mode").map(|p| p.cast::<c_int>().cast_const())
         },

@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::config::LumosConfig;
 use crate::expand::preview_alias_expand;
@@ -37,6 +37,10 @@ use super::symbols::{
 };
 
 static IN_SIGWINCH_REDISPLAY: AtomicBool = AtomicBool::new(false);
+/// Cursor row within Readline's display after the last redraw. `rl_resize_terminal` zeroes
+/// Readline's own copy before calling a custom redisplay function, so a resize redraw needs this
+/// to find the first row again.
+static LAST_CURSOR_ROW: AtomicI32 = AtomicI32::new(0);
 
 struct SigwinchGuard;
 
@@ -85,7 +89,13 @@ pub(super) unsafe extern "C" fn on_redisplay() {
             if use_sync && !outstream.is_null() {
                 let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
             }
+            let row = LAST_CURSOR_ROW.load(Ordering::SeqCst);
+            if row > 0 && !outstream.is_null() {
+                let up = format!("\x1b[{row}A\r\x1b[J");
+                let _ = libc::fwrite(up.as_ptr().cast(), 1, up.len(), outstream);
+            }
             after_sigwinch();
+            record_cursor_row(sym);
             if !outstream.is_null() {
                 if use_sync {
                     let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
@@ -114,6 +124,7 @@ pub(super) unsafe extern "C" fn on_redisplay() {
         {
             paint_overlay(sym, outstream, &line, cursor_byte);
         }
+        record_cursor_row(sym);
 
         if !outstream.is_null() && !in_sigwinch {
             if use_sync {
@@ -122,6 +133,12 @@ pub(super) unsafe extern "C" fn on_redisplay() {
             let _ = libc::fflush(outstream);
         }
     }));
+}
+
+fn record_cursor_row(sym: &Symbols) {
+    if let Some(ptr) = sym.rl_last_v_pos {
+        LAST_CURSOR_ROW.store(unsafe { *ptr }, Ordering::SeqCst);
+    }
 }
 
 /// Drop the key hints from the multi-line prompt before the command runs, so the scrollback keeps
@@ -224,6 +241,23 @@ unsafe fn rewind_to_prompt_top(swap: &PromptSwap, outstream: *mut libc::FILE, pr
     };
     unsafe {
         let _ = libc::fwrite(rewind.as_ptr().cast(), 1, rewind.len(), outstream);
+    }
+}
+
+/// Redraw the prompt and buffer in place after an inline picker has returned the cursor to the
+/// row Readline left it on.
+pub(super) fn redraw_prompt_in_place(sym: &Symbols) {
+    unsafe {
+        let outstream = *sym.rl_outstream;
+        let prompt_ptr = *sym.rl_prompt;
+        if let Some(swap) = sym.prompt_swap.as_ref()
+            && !outstream.is_null()
+            && !prompt_ptr.is_null()
+        {
+            let prompt = CStr::from_ptr(prompt_ptr).to_string_lossy();
+            rewind_to_prompt_top(swap, outstream, &prompt);
+        }
+        let _ = (sym.rl_forced_update_display)();
     }
 }
 

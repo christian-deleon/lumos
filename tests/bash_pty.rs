@@ -95,6 +95,26 @@ fn expect_prompt_after(master: &mut fs::File, transcript: &mut String, output: &
     expect_out(master, transcript, prompt);
 }
 
+/// Read whatever output is pending until the PTY has been quiet for 100ms.
+fn drain_pending(master: &mut fs::File, transcript: &mut String) {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(master);
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&raw mut pfd, 1, 100) } <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            return;
+        }
+        match master.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => transcript.push_str(&String::from_utf8_lossy(&buf[..n])),
+        }
+    }
+}
+
 fn spawn_pty_bash(bash: &Path, rc: &Path, home: &Path) -> (fs::File, std::process::Child) {
     let mut master_fd: libc::c_int = 0;
     let mut slave_fd: libc::c_int = 0;
@@ -620,6 +640,66 @@ fn multiline_buffers_move_below_the_prompt_row_which_shows_key_hints_until_the_c
     );
 
     let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn sigwinch_resize_redraws_a_multiline_buffer_from_its_first_row() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rc = tmp.path().join("bashrc_sigwinch_ml");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='WML> '\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "WML> ");
+    master
+        .write_all(b"echo first_row\x1b\recho second_row")
+        .expect("type two lines");
+    expect_out(&mut master, &mut transcript, "second_row");
+    std::thread::sleep(Duration::from_millis(300));
+    drain_pending(&mut master, &mut transcript);
+
+    transcript.clear();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&master);
+    let ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+    let tiocswinsz = libc::TIOCSWINSZ as _;
+    assert_eq!(unsafe { libc::ioctl(fd, tiocswinsz, &raw const ws) }, 0);
+    let pgid = i32::try_from(child.id()).expect("child pid fits i32");
+    assert_eq!(unsafe { libc::kill(-pgid, libc::SIGWINCH) }, 0);
+
+    expect_out(&mut master, &mut transcript, "second_row");
+    // The cursor sits on the second row; repainting without first moving up one row leaves the
+    // old first row on screen above the new one.
+    let first_row_at = transcript.find("first_row").expect("first row redrawn");
+    let before = &transcript[..first_row_at];
+    assert!(
+        before.contains("\x1b[1A") || before.contains("\x1b[A"),
+        "resize must move up to the first row before redrawing; got: {transcript:?}"
+    );
+
+    let _ = master.write_all(b"\x03exit\r");
     drop(master);
     let _ = child.kill();
     let _ = child.wait();

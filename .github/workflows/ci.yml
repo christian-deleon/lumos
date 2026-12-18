@@ -88,36 +88,23 @@ jobs:
         if: steps.changes.outputs.docs == 'true'
         run: npx --yes prettier@3.10.2 --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
 
-  check:
-    name: ${{ matrix.label }}
+  # Linux stays unconstrained so PRs do not block each other on Ubuntu capacity.
+  check-linux:
+    name: Rust Checks (Linux)
     needs: preflight
     if: needs.preflight.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            label: Rust Checks (Linux)
-            components: clippy, rustfmt
-          - os: macos-latest
-            label: Rust Tests (macOS)
-            components: clippy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: ${{ matrix.components }}
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-nextest
-      - name: Install Bash 5 on macOS for PTY tests
-        if: runner.os == 'macOS'
-        run: brew install bash
       - name: Check Rust formatting
-        if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Lint with Clippy
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
@@ -126,15 +113,12 @@ jobs:
       - name: Run doctests
         run: cargo test --doc --locked
       - name: Set up Zig for Linux glibc 2.28 check
-        if: runner.os == 'Linux'
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       - name: Install cargo-zigbuild
-        if: runner.os == 'Linux'
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
           tool: cargo-zigbuild
       - name: Verify Linux glibc 2.28 ceiling and hidden sqlite3 symbols
-        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28
@@ -153,8 +137,38 @@ jobs:
             echo "$bad" >&2
             exit 1
           fi
+
+  # Hosted macOS arm64 is capacity-constrained: jobs that never acquire a runner
+  # are cancelled after ~15m (not timeout-minutes). Serialize across the repo so
+  # Dependabot batches do not all burn that acquisition window at once.
+  # See .github/workflows/ci-retry-macos.yml for acquisition-failure retries.
+  check-macos:
+    name: Rust Tests (macOS)
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    concurrency:
+      group: lumos-macos-ci
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-nextest
+      - name: Install Bash 5 on macOS for PTY tests
+        run: brew install bash
+      - name: Lint with Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Run unit and PTY tests
+        run: cargo nextest run --all-features --locked
+      - name: Run doctests
+        run: cargo test --doc --locked
       - name: Verify macOS hidden sqlite3 symbols and zero dynamic readline/sqlite link
-        if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           so="target/debug/liblumos.dylib"
@@ -190,21 +204,22 @@ jobs:
     name: CI
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [preflight, check, security]
+    needs: [preflight, check-linux, check-macos, security]
     if: always()
     steps:
       - name: Verify required job outcomes
         env:
           PREFLIGHT: ${{ needs.preflight.result }}
-          CHECK: ${{ needs.check.result }}
+          CHECK_LINUX: ${{ needs.check-linux.result }}
+          CHECK_MACOS: ${{ needs.check-macos.result }}
           SECURITY: ${{ needs.security.result }}
         run: |
-          echo "preflight=${PREFLIGHT} check=${CHECK} security=${SECURITY}"
+          echo "preflight=${PREFLIGHT} check-linux=${CHECK_LINUX} check-macos=${CHECK_MACOS} security=${SECURITY}"
           if [[ "$PREFLIGHT" != "success" ]]; then
             echo "::error::preflight job did not succeed (${PREFLIGHT})"
             exit 1
           fi
-          for res in "$CHECK" "$SECURITY"; do
+          for res in "$CHECK_LINUX" "$CHECK_MACOS" "$SECURITY"; do
             if [[ "$res" != "success" && "$res" != "skipped" ]]; then
               echo "::error::downstream job did not pass (${res})"
               exit 1

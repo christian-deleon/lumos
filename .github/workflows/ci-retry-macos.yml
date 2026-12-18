@@ -1,0 +1,78 @@
+# GitHub-hosted macOS arm64 runners are capacity-constrained. Jobs that never
+# acquire a runner are cancelled after ~15 minutes with empty steps and
+# runner_id 0 ("not acquired by Runner of type hosted"). That cancel is NOT
+# controlled by timeout-minutes. Re-running failed jobs usually succeeds later.
+#
+# This workflow auto-retries CI runs whose only actionable failure is that
+# acquisition cancel (gate failure alone is ignored). Caps at attempt < 3.
+name: Retry macOS CI
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: Retry unacquired macOS jobs
+    if: >
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Detect runner-acquisition cancellation and re-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs")"
+
+          macos_unacquired="$(
+            jq -r '
+              [.jobs[]
+                | select(
+                    (.name | test("macOS"; "i"))
+                    and .conclusion == "cancelled"
+                    and ((.steps // []) | length) == 0
+                    and ((.runner_id // 0) == 0)
+                  )
+                | .name
+              ] | unique | .[]
+            ' <<<"$jobs_json"
+          )"
+
+          real_failures="$(
+            jq -r '
+              [.jobs[]
+                | select(
+                    .conclusion == "failure"
+                    and .name != "CI"
+                  )
+                | .name
+              ] | unique | .[]
+            ' <<<"$jobs_json"
+          )"
+
+          if [[ -z "$macos_unacquired" ]]; then
+            echo "No cancelled macOS job with empty steps / no runner; skipping retry."
+            exit 0
+          fi
+
+          if [[ -n "$real_failures" ]]; then
+            echo "Real job failures present; not retrying acquisition cancel alone:"
+            printf '%s\n' "$real_failures"
+            exit 0
+          fi
+
+          echo "macOS runner never acquired for:"
+          printf '%s\n' "$macos_unacquired"
+          echo "Re-running failed jobs for workflow run ${RUN_ID} (attempt ${{ github.event.workflow_run.run_attempt }})."
+          gh run rerun "$RUN_ID" --failed --repo "$REPO"

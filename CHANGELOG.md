@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-18
+
+### Fixed
+
+- **History ghost suggestions with missing paths**: skip history ghost entries whose path-shaped arguments no longer exist on disk, and fall through to the next history match.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
@@ -98,7 +104,8 @@ Initial public release of **Lumos** — a native Bash 5+ line-editor plugin (`en
 - **Shell & environment hardening**: safe `enable -d lumos` unload (`lumos_builtin_unload` + `RTLD_NODELETE`), full Emacs + Vi (`vi-insert` / `vi-command`) keymap support, `lumos doctor` diagnostics, `TERM=dumb`/`TERM=linux`/`NO_COLOR` guards, and glibc `2.28` release compatibility.
 - **Packaging**: `install.sh` (SHA-256 verified), `share/lumos.bash` loader, AUR `PKGBUILD`s (`lumos-bin` and `lumos-git`), Homebrew formula (`christian-deleon/tap/lumos`), and Nix flake (`flake.nix`).
 
-[Unreleased]: https://github.com/christian-deleon/lumos/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/christian-deleon/lumos/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/christian-deleon/lumos/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/christian-deleon/lumos/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/christian-deleon/lumos/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/christian-deleon/lumos/compare/v0.3.1...v0.4.0

@@ -106,6 +106,8 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
         ctx.scope_stats,
         ctx.now,
         suggest_cfg,
+        ctx.cwd,
+        ctx.home,
     ) {
         return Some(suffix);
     }
@@ -298,6 +300,34 @@ mod tests {
         names.iter().map(|s| (*s).to_string()).collect()
     }
 
+    fn ghost_for<'a>(
+        line: &'a str,
+        history: &'a [&'a str],
+        stats: Option<&'a StatsStore>,
+        cwd: Option<&'a Path>,
+        home: Option<&'a str>,
+        scope_stats: Option<SuggestScopeStats<'a>>,
+    ) -> Option<String> {
+        let commands = HashSet::new();
+        let aliases = HashMap::new();
+        suggest_ghost(&SuggestContext {
+            line,
+            cursor_byte: line.len(),
+            history,
+            stats,
+            trees: None,
+            outcomes: None,
+            typo_shadowed: None,
+            suggest_cfg: None,
+            now: 1_700_000_000,
+            commands: &commands,
+            aliases: &aliases,
+            cwd,
+            home,
+            scope_stats,
+        })
+    }
+
     #[test]
     fn ghost_picks_most_recent_longer_prefix_match_at_eol() {
         let history = [
@@ -416,6 +446,230 @@ mod tests {
             scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx).as_deref(), Some("atus"));
+    }
+
+    fn record_stale_over_live(stats: &mut StatsStore, stale: &str, live: &str, now: u64) {
+        for i in 0..20 {
+            stats.record(stale, now - i);
+        }
+        stats.record(live, now - 86_400);
+    }
+
+    #[test]
+    fn suggest_ghost_skips_missing_path_for_the_next_history_line() {
+        use crate::stats::StatEntry;
+
+        let now = 1_700_000_000;
+        let dir = tempdir().expect("tempdir");
+        let live = dir.path().join("live.rs");
+        fs::write(&live, "").expect("live.rs");
+        let gone_line = format!("vim {}", dir.path().join("gone.rs").to_str().expect("utf8"));
+        let live_line = format!("vim {}", live.to_str().expect("utf8"));
+        let mut stats = StatsStore::new();
+        record_stale_over_live(&mut stats, &gone_line, &live_line, now);
+        let history = [gone_line.as_str(), live_line.as_str()];
+        let directory = HashMap::from([(
+            gone_line.clone(),
+            StatEntry {
+                count: 40,
+                last_seen: now,
+            },
+        )]);
+        assert_eq!(
+            ghost_for(
+                "vim ",
+                &history,
+                Some(&stats),
+                Some(dir.path()),
+                None,
+                Some(SuggestScopeStats {
+                    git_repo: None,
+                    directory: Some(&directory),
+                    git_repo_outcomes: None,
+                    directory_outcomes: None,
+                }),
+            )
+            .as_deref(),
+            Some(live.to_str().expect("utf8"))
+        );
+
+        let mut rel_stats = StatsStore::new();
+        record_stale_over_live(&mut rel_stats, "vim ./gone.rs", "vim ./live.rs", now);
+        assert_eq!(
+            ghost_for(
+                "vim ",
+                &["vim ./gone.rs", "vim ./live.rs"],
+                Some(&rel_stats),
+                Some(dir.path()),
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("./live.rs")
+        );
+    }
+
+    #[test]
+    fn suggest_ghost_skips_missing_quoted_cd_and_tilde_paths() {
+        let now = 1_700_000_000;
+        let dir = tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join("keep")).expect("keep");
+        let live_file = dir.path().join("live file.rs");
+        fs::write(&live_file, "").expect("live file");
+        let home = dir.path().join("home");
+        fs::create_dir(&home).expect("home");
+        fs::write(home.join("live.txt"), "").expect("~/live.txt");
+
+        let quoted_gone = format!(
+            "vim '{}'",
+            dir.path().join("gone file.rs").to_str().expect("utf8")
+        );
+        let quoted_live = format!("vim '{}'", live_file.to_str().expect("utf8"));
+        let quoted_suffix = quoted_live["vim ".len()..].to_string();
+        let mut quoted_stats = StatsStore::new();
+        record_stale_over_live(&mut quoted_stats, &quoted_gone, &quoted_live, now);
+        let quoted_history = [quoted_gone.as_str(), quoted_live.as_str()];
+        assert_eq!(
+            ghost_for(
+                "vim ",
+                &quoted_history,
+                Some(&quoted_stats),
+                Some(dir.path()),
+                None,
+                None,
+            )
+            .as_deref(),
+            Some(quoted_suffix.as_str())
+        );
+
+        let mut cd_stats = StatsStore::new();
+        record_stale_over_live(&mut cd_stats, "cd old", "cd keep", now);
+        record_stale_over_live(&mut cd_stats, "pushd old", "pushd keep", now);
+        assert_eq!(
+            ghost_for(
+                "cd ",
+                &["cd old", "cd keep"],
+                Some(&cd_stats),
+                Some(dir.path()),
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("keep")
+        );
+        assert_eq!(
+            ghost_for(
+                "pushd ",
+                &["pushd old", "pushd keep"],
+                Some(&cd_stats),
+                Some(dir.path()),
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("keep")
+        );
+
+        let home_s = home.to_str().expect("utf8");
+        let mut tilde_stats = StatsStore::new();
+        record_stale_over_live(&mut tilde_stats, "vim ~/gone.txt", "vim ~/live.txt", now);
+        assert_eq!(
+            ghost_for(
+                "vim ",
+                &["vim ~/gone.txt", "vim ~/live.txt"],
+                Some(&tilde_stats),
+                None,
+                Some(home_s),
+                None,
+            )
+            .as_deref(),
+            Some("~/live.txt")
+        );
+
+        let mkdir_line = format!(
+            "mkdir {}",
+            dir.path().join("brand-new").to_str().expect("utf8")
+        );
+        assert_eq!(
+            ghost_for(
+                "mkdir ",
+                &[mkdir_line.as_str()],
+                None,
+                Some(dir.path()),
+                None,
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn suggest_ghost_keeps_history_that_does_not_name_a_checked_path() {
+        let dir = tempdir().expect("tempdir");
+        let redir = format!(
+            "echo hi > {}",
+            dir.path().join("brand-new.txt").to_str().expect("utf8")
+        );
+        assert_eq!(
+            ghost_for("ls ", &["ls *.log"], None, Some(dir.path()), None, None).as_deref(),
+            Some("*.log")
+        );
+        assert_eq!(
+            ghost_for(
+                "curl ",
+                &["curl https://example.com/missing-page"],
+                None,
+                Some(dir.path()),
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("https://example.com/missing-page")
+        );
+        assert_eq!(
+            ghost_for(
+                "echo ",
+                &[redir.as_str()],
+                None,
+                Some(dir.path()),
+                None,
+                None
+            )
+            .as_deref(),
+            Some(redir.strip_prefix("echo ").expect("prefix"))
+        );
+        assert_eq!(
+            ghost_for(
+                "vim ",
+                &["vim /mnt/c/Users/gone.txt"],
+                None,
+                Some(dir.path()),
+                None,
+                None,
+            )
+            .as_deref(),
+            Some("/mnt/c/Users/gone.txt")
+        );
+        assert_eq!(
+            ghost_for(
+                "vim ",
+                &["vim ~other/missing.txt"],
+                None,
+                Some(dir.path()),
+                Some(dir.path().to_str().expect("utf8")),
+                None,
+            )
+            .as_deref(),
+            Some("~other/missing.txt")
+        );
+        assert_eq!(
+            ghost_for("cd ", &["cd -"], None, Some(dir.path()), None, None).as_deref(),
+            Some("-")
+        );
+        assert_eq!(
+            ghost_for("pushd ", &["pushd +1"], None, Some(dir.path()), None, None).as_deref(),
+            Some("+1")
+        );
     }
 
     #[test]
@@ -1128,6 +1382,7 @@ mod tests {
         let now = 1_700_000_000;
         let dir = tempdir().expect("tempdir");
         fs::write(dir.path().join("foo.txt"), "").expect("write foo.txt");
+        fs::create_dir_all(dir.path().join("target/debug")).expect("target/debug");
 
         let commands = cmd_set(&["rm", "cp", "mv", "make", "git", "kubectl"]);
         let aliases = HashMap::from([("k".to_string(), "kubectl".to_string())]);
@@ -1135,7 +1390,8 @@ mod tests {
             TreeIndex::from_command_paths(["kubectl delete", "kubectl describe", "kubectl get"]);
         let cfg = SuggestConfig::default();
 
-        // 1. Destroy (`rm -rf target/debug`): blocked after 1 good run even with target prefix.
+        // 1. Destroy (`rm -rf target/debug`): one good run does not unlock the history
+        // line. The live `target/` directory can still complete.
         let mut stats_one = StatsStore::new();
         stats_one.record("rm -rf target/debug", now - 10);
         stats_one.record_outcome("rm -rf target/debug", Some(0));
@@ -1155,7 +1411,7 @@ mod tests {
             scope_stats: None,
             suggest_cfg: Some(&cfg),
         };
-        assert_eq!(suggest_ghost(&ctx_one), None);
+        assert_eq!(suggest_ghost(&ctx_one).as_deref(), Some("rget/"));
 
         // After 2 good runs: blocked on short/flag-only prefixes, allowed on `rm -rf ta`.
         let mut stats_two = stats_one.clone();
@@ -1224,7 +1480,7 @@ mod tests {
             scope_stats: None,
             suggest_cfg: Some(&cfg),
         };
-        assert_eq!(suggest_ghost(&ctx_bad_rm), None);
+        assert_eq!(suggest_ghost(&ctx_bad_rm).as_deref(), Some("rget/"));
 
         // 2. Mutate (`cp .env.example .env`): allowed after 1 good run once target prefix >= 2.
         let mut stats_cp = StatsStore::new();

@@ -3,12 +3,15 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::SuggestConfig;
 use crate::edit::{QuoteContext, quote_filename_for_shell};
 use crate::path_cache::is_slow_path_dir;
 use crate::safety::{is_destructive_command_word, is_destructive_subcommand_word};
+use crate::shell::scan::{is_glob, is_url, unquote_word};
+use crate::shell::{ArgKind, parse};
 use crate::stats::{OutcomeStats, StatEntry, StatsStore};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::TreeIndex;
@@ -39,6 +42,101 @@ pub(super) enum CursorRole<'a> {
     None,
 }
 
+/// Keep a history line unless a path it names is confirmed missing.
+///
+/// Path-shaped words (absolute, `~`, `./`, `../`, or containing `/`) and bare
+/// `cd` / `pushd` operands are checked. Globs, URLs, flags, redirection targets,
+/// other users' `~name` paths, and anything under `/mnt` are left alone.
+fn history_paths_available(entry: &str, cwd: Option<&Path>, home: Option<&str>) -> bool {
+    if !entry_may_name_path(entry) {
+        return true;
+    }
+    let parsed = parse(entry);
+    for segment in &parsed.segments {
+        let dir_builtin = segment
+            .command
+            .as_ref()
+            .is_some_and(|cmd| cmd.text == "cd" || cmd.text == "pushd");
+        for arg in &segment.args {
+            if !matches!(arg.kind, ArgKind::Plain | ArgKind::Quoted) {
+                continue;
+            }
+            let word = unquote_word(&entry[arg.range.clone()]);
+            if !should_check_path(&word, dir_builtin) {
+                continue;
+            }
+            if path_is_missing(&word, cwd, home) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn entry_may_name_path(entry: &str) -> bool {
+    entry.contains(['/', '~']) || entry.contains("cd") || entry.contains("pushd")
+}
+
+fn should_check_path(word: &str, dir_builtin: bool) -> bool {
+    if word.is_empty() || word.contains(['$', '`']) || is_glob(word) || is_url(word) {
+        return false;
+    }
+    if is_path_shaped(word) {
+        return true;
+    }
+    dir_builtin && !is_dir_stack_operand(word)
+}
+
+fn is_path_shaped(word: &str) -> bool {
+    word == "."
+        || word == ".."
+        || word.starts_with('/')
+        || word.starts_with('~')
+        || word.starts_with("./")
+        || word.starts_with("../")
+        || word.contains('/')
+}
+
+fn is_dir_stack_operand(word: &str) -> bool {
+    if word == "-" {
+        return true;
+    }
+    let Some(rest) = word.strip_prefix(['+', '-']) else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn path_is_missing(word: &str, cwd: Option<&Path>, home: Option<&str>) -> bool {
+    let Some(path) = resolve_history_path(word, cwd, home) else {
+        return false;
+    };
+    if is_slow_path_dir(&path) {
+        return false;
+    }
+    matches!(
+        fs::metadata(&path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound
+    )
+}
+
+fn resolve_history_path(word: &str, cwd: Option<&Path>, home: Option<&str>) -> Option<PathBuf> {
+    if word == "~" {
+        return home.map(PathBuf::from);
+    }
+    if let Some(rest) = word.strip_prefix("~/") {
+        return Some(Path::new(home?).join(rest));
+    }
+    if word.starts_with('~') {
+        return None;
+    }
+    let path = Path::new(word);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    Some(cwd?.join(path))
+}
+
 fn history_suffix<'a>(
     entry: &'a str,
     line: &str,
@@ -56,6 +154,7 @@ fn history_suffix<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_recency_history(
     line: &str,
     expanded_prefix: Option<&str>,
@@ -64,6 +163,8 @@ fn match_recency_history(
     shadowed: Option<&HashSet<String>>,
     aliases: &HashMap<String, String>,
     suggest_cfg: &SuggestConfig,
+    cwd: Option<&Path>,
+    home: Option<&str>,
 ) -> Option<String> {
     let mut fallback_failing: Option<&str> = None;
     for &entry in history.iter().rev() {
@@ -71,6 +172,9 @@ fn match_recency_history(
             continue;
         };
         if is_shadowed(entry, shadowed, suggest_cfg) {
+            continue;
+        }
+        if !history_paths_available(entry, cwd, home) {
             continue;
         }
         let outcome = outcomes.and_then(|m| m.get(entry)).copied();
@@ -99,6 +203,8 @@ fn match_scoped_tiers(
     use_frecency: bool,
     now: u64,
     suggest_cfg: &SuggestConfig,
+    cwd: Option<&Path>,
+    home: Option<&str>,
 ) -> Option<String> {
     if let Some(git_repo) = scopes.git_repo
         && let Some(suffix) = match_scoped_history(
@@ -113,6 +219,8 @@ fn match_scoped_tiers(
             use_frecency,
             now,
             suggest_cfg,
+            cwd,
+            home,
         )
     {
         return Some(suffix);
@@ -130,6 +238,8 @@ fn match_scoped_tiers(
             use_frecency,
             now,
             suggest_cfg,
+            cwd,
+            home,
         );
     }
     None
@@ -146,6 +256,8 @@ pub(super) fn match_history_frecency(
     scope_stats: Option<SuggestScopeStats<'_>>,
     now: u64,
     suggest_cfg: &SuggestConfig,
+    cwd: Option<&Path>,
+    home: Option<&str>,
 ) -> Option<String> {
     let expanded_prefix = expand_leading_alias_prefix(line, aliases);
     let exp = expanded_prefix.as_deref();
@@ -162,13 +274,25 @@ pub(super) fn match_history_frecency(
             use_frecency,
             now,
             suggest_cfg,
+            cwd,
+            home,
         )
     {
         return Some(suffix);
     }
 
     let Some(stats_store) = stats else {
-        return match_recency_history(line, exp, history, outcomes, shadowed, aliases, suggest_cfg);
+        return match_recency_history(
+            line,
+            exp,
+            history,
+            outcomes,
+            shadowed,
+            aliases,
+            suggest_cfg,
+            cwd,
+            home,
+        );
     };
 
     let mut best: Option<(&str, f64, u64, usize)> = None;
@@ -179,6 +303,9 @@ pub(super) fn match_history_frecency(
             continue;
         };
         if !seen.insert(entry) || is_shadowed(entry, shadowed, suggest_cfg) {
+            continue;
+        }
+        if !history_paths_available(entry, cwd, home) {
             continue;
         }
         let outcome = outcomes.and_then(|m| m.get(entry)).copied();
@@ -215,6 +342,9 @@ pub(super) fn match_history_frecency(
         if !seen.insert(entry) || is_shadowed(entry, shadowed, suggest_cfg) {
             continue;
         }
+        if !history_paths_available(entry, cwd, home) {
+            continue;
+        }
         let outcome = outcomes.and_then(|m| m.get(entry)).copied();
         if !passes_destructive_history_gate(entry, line, outcome, stat.count, aliases, suggest_cfg)
         {
@@ -243,6 +373,8 @@ fn match_scoped_history(
     use_frecency: bool,
     now: u64,
     suggest_cfg: &SuggestConfig,
+    cwd: Option<&Path>,
+    home: Option<&str>,
 ) -> Option<String> {
     // Tuple: (entry, suffix, score, last_seen, count, in_dir_tiebreak, healthy)
     let mut best: Option<(&str, &str, f64, u64, u64, bool, bool)> = None;
@@ -251,6 +383,9 @@ fn match_scoped_history(
             continue;
         };
         if is_shadowed(entry, shadowed, suggest_cfg) {
+            continue;
+        }
+        if !history_paths_available(entry, cwd, home) {
             continue;
         }
         let outcome = scope_outcomes

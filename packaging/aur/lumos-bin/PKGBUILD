@@ -1,6 +1,6 @@
 # Maintainer: Christian De Leon <christian@deleon.me>
 pkgname=lumos-bin
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc='Native Bash 5+ line-editor plugin with ghost autosuggestions, syntax highlighting, and inline fuzzy pickers'
 arch=('x86_64' 'aarch64')
@@ -12,8 +12,8 @@ conflicts=('lumos' 'lumos-git')
 install='lumos.install'
 source_x86_64=("${pkgname}-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/lumos-${pkgver}-linux_x86_64.tar.gz")
 source_aarch64=("${pkgname}-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/lumos-${pkgver}-linux_aarch64.tar.gz")
-sha256sums_x86_64=('00e7fadcfa097e22ab33fb45ffc4c9fb11ec46ca38afa046c234372c593bd83d')
-sha256sums_aarch64=('8d05faecac8d15b225a120db0939a4836c70e66562b8b0fac8cbd34a1f7a743c')
+sha256sums_x86_64=('4c3829bb16ef2d3ef1e71e1a4b4071c47bbdac85c7e9f18dc4f0ac655c282ca7')
+sha256sums_aarch64=('7ef02e9eec0e9a260ba856ff0f149398ddded5cc137ca11c987e86b35fa5903b')
 
 package() {
     install -Dm755 "${srcdir}/lumos.so" "${pkgdir}/usr/lib/lumos/lumos.so"

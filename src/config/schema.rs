@@ -247,6 +247,20 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
         description: KeyAction::LineEnd.description(),
     },
     ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::Indent.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::Indent.default_toml(),
+        description: KeyAction::Indent.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::RunNow.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::RunNow.default_toml(),
+        description: KeyAction::RunNow.description(),
+    },
+    ConfigOption {
         section: Some("history"),
         key: "enabled",
         aliases: &[],

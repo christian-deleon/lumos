@@ -290,7 +290,7 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
              enable -f '{}' lumos\n\
              lumos init\n\
              lumos status\n\
-             bind -q complete\n",
+             bind -q menu-complete\n",
             tmp.path().join("empty_history").display(),
             state_dir.display(),
             lib.display()
@@ -302,8 +302,12 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     let mut transcript = String::new();
 
     expect_out(&mut master, &mut transcript, "frecency=true");
-    expect_out(&mut master, &mut transcript, "complete can be invoked via");
-    expect_out(&mut master, &mut transcript, "\\C-i");
+    // Lumos takes Tab over from the user's `menu-complete` so it can indent or open the picker.
+    expect_out(
+        &mut master,
+        &mut transcript,
+        "menu-complete is not bound to any keys",
+    );
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     // Cold-start command fallback: `print` -> `f` (`printf` builtin).
@@ -2723,6 +2727,45 @@ fn multiline_buffer_edits_with_alt_enter_up_down_home_and_end() {
 }
 
 #[test]
+fn multiline_lines_indent_with_tab_in_their_leading_spaces() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rc = tmp.path().join("bashrc_ml_tab");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='MT_PROMPT> '\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            tmp.path().join("state").display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "MT_PROMPT> ");
+
+    // 1. Tab at the start of a line indents it, even inside an open quote.
+    transcript.clear();
+    master
+        .write_all(b"printf '%s|' \"a\x1b\r\tb\"\r")
+        .expect("indent second line");
+    expect_prompt_after(&mut master, &mut transcript, "a\r\n  b|", "MT_PROMPT> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn smart_enter_keeps_unfinished_commands_editable_and_ctrl_j_runs_anyway() {
     let Some(bash) = find_modern_bash() else {
         eprintln!("skipping PTY test: Bash 5+ not found");
@@ -2732,6 +2775,8 @@ fn smart_enter_keeps_unfinished_commands_editable_and_ctrl_j_runs_anyway() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let state_dir = tmp.path().join("state");
 
+    let config = tmp.path().join("config.toml");
+    fs::write(&config, "[keybindings]\nrun_now = \"Alt+R\"\n").expect("write config");
     let rc = tmp.path().join("bashrc_smart_enter");
     fs::write(
         &rc,
@@ -2739,10 +2784,12 @@ fn smart_enter_keeps_unfinished_commands_editable_and_ctrl_j_runs_anyway() {
             "PS1='SE_PROMPT> '\n\
              PS2='SE_MORE> '\n\
              export LUMOS_STATE_DIR='{}'\n\
+             export LUMOS_CONFIG='{}'\n\
              LUMOS_SMART_ENTER=1\n\
              enable -f '{}' lumos\n\
              lumos init\n",
             state_dir.display(),
+            config.display(),
             lib.display()
         ),
     )
@@ -2774,6 +2821,22 @@ fn smart_enter_keeps_unfinished_commands_editable_and_ctrl_j_runs_anyway() {
         .write_all(b"echo forced_$((6*7)); fi\r")
         .expect("finish if at PS2");
     expect_prompt_after(&mut master, &mut transcript, "forced_42\r\n", "SE_PROMPT> ");
+
+    // A configured `run_now` key does the same as Ctrl+J.
+    transcript.clear();
+    master
+        .write_all(b"if true; then\x1br")
+        .expect("run_now on unfinished if");
+    expect_out(&mut master, &mut transcript, "SE_MORE> ");
+    master
+        .write_all(b"echo via_run_now; fi\r")
+        .expect("finish if at PS2");
+    expect_prompt_after(
+        &mut master,
+        &mut transcript,
+        "via_run_now\r\n",
+        "SE_PROMPT> ",
+    );
 
     let _ = master.write_all(b"exit\r");
     drop(master);

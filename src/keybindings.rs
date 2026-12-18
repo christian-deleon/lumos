@@ -57,10 +57,12 @@ pub enum KeyAction {
     InsertNewline,
     LineStart,
     LineEnd,
+    Indent,
+    RunNow,
 }
 
 impl KeyAction {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 16;
 
     pub const ALL: &'static [Self; Self::COUNT] = &[
         Self::AcceptSuggestion,
@@ -77,6 +79,8 @@ impl KeyAction {
         Self::InsertNewline,
         Self::LineStart,
         Self::LineEnd,
+        Self::Indent,
+        Self::RunNow,
     ];
 
     #[must_use]
@@ -96,6 +100,8 @@ impl KeyAction {
             Self::InsertNewline => 11,
             Self::LineStart => 12,
             Self::LineEnd => 13,
+            Self::Indent => 14,
+            Self::RunNow => 15,
         }
     }
 
@@ -116,6 +122,8 @@ impl KeyAction {
             Self::InsertNewline => "insert_newline",
             Self::LineStart => "line_start",
             Self::LineEnd => "line_end",
+            Self::Indent => "indent",
+            Self::RunNow => "run_now",
         }
     }
 
@@ -136,6 +144,8 @@ impl KeyAction {
             Self::InsertNewline => &["Alt+Enter"],
             Self::LineStart => &["Home", "Ctrl+A"],
             Self::LineEnd => &["Ctrl+E"],
+            Self::Indent => &["Tab"],
+            Self::RunNow => &[],
         }
     }
 
@@ -156,6 +166,8 @@ impl KeyAction {
             Self::InsertNewline => "\"Alt+Enter\"",
             Self::LineStart => "[\"Home\", \"Ctrl+A\"]",
             Self::LineEnd => "\"Ctrl+E\"",
+            Self::Indent => "\"Tab\"",
+            Self::RunNow => "[]",
         }
     }
 
@@ -176,6 +188,12 @@ impl KeyAction {
             Self::InsertNewline => "Insert a newline without running the command",
             Self::LineStart => "Move to start of the current line, then of the whole command",
             Self::LineEnd => "Move to end of the current line, then of the whole command",
+            Self::Indent => {
+                "Indent a line of a multi-line command from its leading spaces; otherwise complete"
+            }
+            Self::RunNow => {
+                "Run the command now, like Ctrl+J, even when smart Enter would add a line"
+            }
         }
     }
 
@@ -187,7 +205,8 @@ impl KeyAction {
             | Self::FuzzyNext
             | Self::FuzzyPrev
             | Self::LineStart
-            | Self::LineEnd => KeymapId::INSERT_MAPS,
+            | Self::LineEnd
+            | Self::Indent => KeymapId::INSERT_MAPS,
             // In vi-insert, Alt+Enter's bytes are `Esc Enter`: leave insert mode and run.
             Self::InsertNewline => KeymapId::EMACS_ONLY,
             Self::HistoryUp
@@ -196,7 +215,8 @@ impl KeyAction {
             | Self::SubcommandTree
             | Self::ToggleSudo
             | Self::ExpandLine
-            | Self::TypoFix => KeymapId::ALL,
+            | Self::TypoFix
+            | Self::RunNow => KeymapId::ALL,
         }
     }
 
@@ -215,7 +235,9 @@ impl KeyAction {
             | Self::ExpandLine
             | Self::InsertNewline
             | Self::LineStart
-            | Self::LineEnd => true,
+            | Self::LineEnd
+            | Self::Indent
+            | Self::RunNow => true,
         }
     }
 }
@@ -351,6 +373,8 @@ struct RawKeybindingsConfig {
     insert_newline: Option<toml::Value>,
     line_start: Option<toml::Value>,
     line_end: Option<toml::Value>,
+    indent: Option<toml::Value>,
+    run_now: Option<toml::Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
@@ -373,6 +397,8 @@ impl From<RawKeybindingsConfig> for KeybindingsConfig {
             (KeyAction::InsertNewline, raw.insert_newline),
             (KeyAction::LineStart, raw.line_start),
             (KeyAction::LineEnd, raw.line_end),
+            (KeyAction::Indent, raw.indent),
+            (KeyAction::RunNow, raw.run_now),
         ];
 
         for (action, opt_val) in fields {
@@ -1049,28 +1075,68 @@ pub fn encode_rl_keyseq(raw_bytes: &[u8]) -> String {
     out
 }
 
+type Occupied = HashMap<(KeymapId, Vec<u8>), BindingTarget>;
+
+/// Bind a single raw byte to `target` in each of `keymaps` where no earlier binding holds it.
+fn bind_where_vacant(
+    bindings: &mut Vec<PlannedBinding>,
+    occupied: &mut Occupied,
+    keymaps: &[KeymapId],
+    (byte, rl_keyseq, display): (u8, &str, &str),
+    target: BindingTarget,
+) {
+    for &keymap in keymaps {
+        if let std::collections::hash_map::Entry::Vacant(vacant) =
+            occupied.entry((keymap, vec![byte]))
+        {
+            vacant.insert(target);
+            bindings.push(PlannedBinding {
+                keymap,
+                seq: KeySeq {
+                    raw_bytes: vec![byte],
+                    rl_keyseq: rl_keyseq.to_string(),
+                    display: display.to_string(),
+                },
+                target,
+            });
+        }
+    }
+}
+
+/// Bind Tab to Readline completion where it is free, returning `true` if an action other than
+/// `indent` (which completes whenever it does not indent) holds it in some insert keymap.
+fn bind_tab_complete(bindings: &mut Vec<PlannedBinding>, occupied: &mut Occupied) -> bool {
+    let claimed = KeymapId::INSERT_MAPS.iter().any(|&keymap| {
+        occupied
+            .get(&(keymap, vec![b'\t']))
+            .is_some_and(|&t| t != BindingTarget::Action(KeyAction::Indent))
+    });
+    bind_where_vacant(
+        bindings,
+        occupied,
+        KeymapId::INSERT_MAPS,
+        (b'\t', "\\t", "Tab"),
+        BindingTarget::TabComplete,
+    );
+    claimed
+}
+
 /// Resolve `[keybindings]` and `[features]` into a deduplicated Readline [`BindingPlan`].
 #[must_use]
 pub fn resolve_bindings(keybindings: &KeybindingsConfig, features: &FeaturesConfig) -> BindingPlan {
     let mut warnings = keybindings.warnings.clone();
     let mut bindings = Vec::new();
-    let mut occupied: HashMap<(KeymapId, Vec<u8>), BindingTarget> = HashMap::new();
+    let mut occupied: Occupied = HashMap::new();
     let mut reported_collisions: HashSet<(KeyAction, KeyAction, Vec<u8>)> = HashSet::new();
 
-    for &keymap in KeymapId::ALL {
-        for &(byte, rl, disp) in &[(b'\r', "\\r", "Enter"), (b'\n', "\\n", "LineFeed")] {
-            let seq = KeySeq {
-                raw_bytes: vec![byte],
-                rl_keyseq: rl.to_string(),
-                display: disp.to_string(),
-            };
-            occupied.insert((keymap, seq.raw_bytes.clone()), BindingTarget::AcceptLine);
-            bindings.push(PlannedBinding {
-                keymap,
-                seq,
-                target: BindingTarget::AcceptLine,
-            });
-        }
+    for key in [(b'\r', "\\r", "Enter"), (b'\n', "\\n", "LineFeed")] {
+        bind_where_vacant(
+            &mut bindings,
+            &mut occupied,
+            KeymapId::ALL,
+            key,
+            BindingTarget::AcceptLine,
+        );
     }
 
     for explicit_pass in [true, false] {
@@ -1085,8 +1151,11 @@ pub fn resolve_bindings(keybindings: &KeybindingsConfig, features: &FeaturesConf
                 for &keymap in action.keymaps() {
                     let slot = (keymap, seq.raw_bytes.clone());
                     if let Some(&existing) = occupied.get(&slot) {
+                        // An explicit binding may take Tab from `indent` quietly; Tab then completes.
+                        let quiet = action == KeyAction::Indent && !explicit_pass;
                         if let BindingTarget::Action(winner) = existing
                             && winner != action
+                            && !quiet
                             && reported_collisions.insert((winner, action, seq.raw_bytes.clone()))
                         {
                             let msg = if keybindings.is_explicit(winner) && !explicit_pass {
@@ -1120,27 +1189,8 @@ pub fn resolve_bindings(keybindings: &KeybindingsConfig, features: &FeaturesConf
         }
     }
 
-    let mut tab_claimed_by_user = false;
-    if features.tab_picker {
-        for &keymap in KeymapId::INSERT_MAPS {
-            let slot = (keymap, vec![b'\t']);
-            if let std::collections::hash_map::Entry::Vacant(vacant) = occupied.entry(slot) {
-                let seq = KeySeq {
-                    raw_bytes: vec![b'\t'],
-                    rl_keyseq: "\\t".to_string(),
-                    display: "Tab".to_string(),
-                };
-                vacant.insert(BindingTarget::TabComplete);
-                bindings.push(PlannedBinding {
-                    keymap,
-                    seq,
-                    target: BindingTarget::TabComplete,
-                });
-            } else {
-                tab_claimed_by_user = true;
-            }
-        }
-    }
+    let tab_claimed_by_user =
+        features.tab_picker && bind_tab_complete(&mut bindings, &mut occupied);
 
     BindingPlan {
         bindings,
@@ -1320,6 +1370,31 @@ mod tests {
     }
 
     #[test]
+    fn default_bindings_give_tab_to_indent_and_leave_run_now_unbound() {
+        let plan = resolve_bindings(&KeybindingsConfig::default(), &FeaturesConfig::default());
+        let lookup = |map: KeymapId, raw: &[u8]| {
+            plan.bindings
+                .iter()
+                .find(|b| b.keymap == map && b.seq.raw_bytes == raw)
+                .map(|b| b.target)
+        };
+        assert!(!plan.tab_claimed_by_user);
+        for &map in KeymapId::INSERT_MAPS {
+            assert_eq!(
+                lookup(map, b"\t"),
+                Some(BindingTarget::Action(KeyAction::Indent))
+            );
+        }
+        assert_eq!(lookup(KeymapId::ViCommand, b"\t"), None);
+        assert!(
+            !plan
+                .bindings
+                .iter()
+                .any(|b| b.target == BindingTarget::Action(KeyAction::RunNow))
+        );
+    }
+
+    #[test]
     fn resolve_bindings_default_matches_exact_stock_lumos_sequences_across_keymaps() {
         let kb = KeybindingsConfig::default();
         let features = FeaturesConfig::default();
@@ -1364,7 +1439,7 @@ mod tests {
                 lookup(map, b"\x1bp"),
                 Some(BindingTarget::Action(KeyAction::FuzzyPrev))
             );
-            assert_eq!(lookup(map, b"\t"), Some(BindingTarget::TabComplete));
+            assert_ne!(lookup(map, b"\t"), None);
             for seq in [b"\x1b[H".as_slice(), b"\x1bOH", b"\x1b[1~", b"\x01"] {
                 assert_eq!(
                     lookup(map, seq),
@@ -1433,7 +1508,7 @@ mod tests {
 
     #[test]
     fn resolve_bindings_omits_disabled_features_and_handles_collisions_and_tab() {
-        // 1. Disabled features omit their gated actions and TabComplete.
+        // 1. Disabled features omit their gated actions; Tab stays bound so it can indent lines.
         let features = FeaturesConfig {
             history_picker: false,
             subcommand_tree: false,
@@ -1449,17 +1524,57 @@ mod tests {
         for b in &plan_gated.bindings {
             assert!(!matches!(
                 b.target,
-                BindingTarget::TabComplete
-                    | BindingTarget::Action(
-                        KeyAction::HistoryPicker
-                            | KeyAction::SubcommandTree
-                            | KeyAction::ToggleSudo
-                            | KeyAction::TypoFix
-                            | KeyAction::FuzzyNext
-                            | KeyAction::FuzzyPrev
-                    )
+                BindingTarget::Action(
+                    KeyAction::HistoryPicker
+                        | KeyAction::SubcommandTree
+                        | KeyAction::ToggleSudo
+                        | KeyAction::TypoFix
+                        | KeyAction::FuzzyNext
+                        | KeyAction::FuzzyPrev
+                )
             ));
         }
+
+        for &map in KeymapId::INSERT_MAPS {
+            assert!(plan_gated.bindings.iter().any(|b| b.keymap == map
+                && b.seq.raw_bytes == b"\t"
+                && b.target == BindingTarget::Action(KeyAction::Indent)));
+        }
+
+        // Moving `indent` elsewhere hands Tab back to completion; `run_now` adds a key, and Ctrl+J
+        // keeps running the command.
+        let kb_moved: KeybindingsConfig = toml::from_str(
+            r#"
+indent = "Alt+I"
+run_now = "Alt+R"
+"#,
+        )
+        .expect("parse keybindings");
+        let plan_moved = resolve_bindings(&kb_moved, &FeaturesConfig::default());
+        assert!(!plan_moved.tab_claimed_by_user);
+        let lookup_moved = |map: KeymapId, raw: &[u8]| {
+            plan_moved
+                .bindings
+                .iter()
+                .find(|b| b.keymap == map && b.seq.raw_bytes == raw)
+                .map(|b| b.target)
+        };
+        assert_eq!(
+            lookup_moved(KeymapId::Emacs, b"\t"),
+            Some(BindingTarget::TabComplete)
+        );
+        assert_eq!(
+            lookup_moved(KeymapId::Emacs, b"\n"),
+            Some(BindingTarget::AcceptLine)
+        );
+        assert_eq!(
+            lookup_moved(KeymapId::Emacs, b"\x1bi"),
+            Some(BindingTarget::Action(KeyAction::Indent))
+        );
+        assert_eq!(
+            lookup_moved(KeymapId::ViCommand, b"\x1br"),
+            Some(BindingTarget::Action(KeyAction::RunNow))
+        );
 
         // 2. Explicit user binding wins over an earlier default binding and emits one deduplicated warning.
         let kb_override: KeybindingsConfig = toml::from_str(

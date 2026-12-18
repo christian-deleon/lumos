@@ -336,6 +336,28 @@ pub fn line_end_target(buf: &str, point: usize) -> usize {
     if end == point { buf.len() } else { end }
 }
 
+const INDENT_WIDTH: usize = 2;
+
+/// Spaces Tab inserts to reach the next indent level, when `point` sits in the leading blanks of a
+/// line in a multi-line buffer; `None` leaves Tab to completion.
+#[must_use]
+pub fn indent_at(buf: &str, point: usize) -> Option<&'static str> {
+    if !buf.contains('\n') || !buf.is_char_boundary(point.min(buf.len())) {
+        return None;
+    }
+    let point = point.min(buf.len());
+    let (start, _) = logical_line_bounds(buf, point);
+    let mut col = 0;
+    for b in buf[start..point].bytes() {
+        col += match b {
+            b' ' => 1,
+            b'\t' => INDENT_WIDTH,
+            _ => return None,
+        };
+    }
+    Some(&"  "[..INDENT_WIDTH - col % INDENT_WIDTH])
+}
+
 fn logical_line_bounds(buf: &str, point: usize) -> (usize, usize) {
     let start = buf[..point].rfind('\n').map_or(0, |i| i + 1);
     let end = buf[point..].find('\n').map_or(buf.len(), |i| point + i);
@@ -567,6 +589,20 @@ mod tests {
         assert_eq!(vertical_move_target(wide, 3, VerticalDir::Down), Some(9));
         assert_eq!(vertical_move_target(wide, 10, VerticalDir::Up), Some(3));
         assert_eq!(vertical_move_target(wide, 9, VerticalDir::Up), Some(3));
+    }
+
+    #[test]
+    fn tab_indents_only_in_the_leading_blanks_of_a_multiline_buffer_line() {
+        assert_eq!(indent_at("for x in a; do\n", 15), Some("  "));
+        assert_eq!(indent_at("for x in a; do\n  ", 17), Some("  "));
+        assert_eq!(indent_at("for x in a; do\n ", 16), Some(" "));
+        assert_eq!(indent_at("for x in a; do\n\tx", 16), Some("  "));
+        assert_eq!(indent_at("for x in a; do\n  echo\ndone", 17), Some("  "));
+
+        // After text on the line, or in a one-line buffer, Tab keeps completing.
+        assert_eq!(indent_at("for x in a; do\n  ec", 19), None);
+        assert_eq!(indent_at("", 0), None);
+        assert_eq!(indent_at("  ", 2), None);
     }
 
     #[test]

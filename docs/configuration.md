@@ -51,6 +51,8 @@ typo_fix = "Alt+X"
 insert_newline = "Alt+Enter"     # Emacs mode only: in vi mode these bytes are `Esc Enter`
 line_start = ["Home", "Ctrl+A"]
 line_end = "Ctrl+E"
+indent = "Tab"                   # indents in a line's leading spaces; otherwise completes
+run_now = []                     # extra keys that run at once like Ctrl+J, e.g. "Alt+R"
 
 [alias_expand]
 enabled = true
@@ -141,7 +143,7 @@ Three features default to `false` to follow a conservative security posture out 
   [features]
   auto_probe = true
   ```
-- **`features.smart_enter` (default: `false`, env: `LUMOS_SMART_ENTER`):** Disabled by default so `Enter` always hands the command to Bash exactly as stock Readline does. When enabled, `Enter` inserts a new line instead whenever the command is unfinished—an unclosed quote, `$(`, `(`, `{`, `if`/`for`/`while`/`case` block, or here-document, or a trailing `|`, `&&`, `||`, or `\`—so every line stays editable in one buffer (with `↑`/`↓` moving between lines) rather than dropping to Bash's `PS2` continuation prompt. `Ctrl+J` always executes immediately, in case Lumos misjudges a command as unfinished.
+- **`features.smart_enter` (default: `false`, env: `LUMOS_SMART_ENTER`):** Disabled by default so `Enter` always hands the command to Bash exactly as stock Readline does. When enabled, `Enter` inserts a new line instead whenever the command is unfinished—an unclosed quote, `$(`, `(`, `{`, `if`/`for`/`while`/`case` block, or here-document, or a trailing `|`, `&&`, `||`, or `\`—so every line stays editable in one buffer (with `↑`/`↓` moving between lines) rather than dropping to Bash's `PS2` continuation prompt. `Ctrl+J` always executes immediately, in case Lumos misjudges a command as unfinished; `[keybindings] run_now` adds more keys that do the same.
   ```toml
   [features]
   smart_enter = true

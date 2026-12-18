@@ -190,13 +190,12 @@ unsafe fn sync_multiline_prompt(sym: &Symbols, outstream: *mut libc::FILE) {
     let target = if multiline {
         let cfg = effective_config(&st);
         let emacs = sym.rl_editing_mode.is_none_or(|mode| unsafe { *mode } == 1);
+        let plan = st.bindings.applied_plan.as_ref();
+        let label = |action| plan.and_then(|p| p.display_label(action));
         let hint = MultilineHint {
-            insert_newline: st
-                .bindings
-                .applied_plan
-                .as_ref()
-                .and_then(|plan| plan.display_label(KeyAction::InsertNewline))
-                .filter(|_| emacs),
+            insert_newline: label(KeyAction::InsertNewline).filter(|_| emacs),
+            indent: label(KeyAction::Indent),
+            switch_lines: label(KeyAction::HistoryUp).zip(label(KeyAction::HistoryDown)),
             smart_enter: cfg.features.smart_enter,
             sgr: if no_color_enabled() {
                 None

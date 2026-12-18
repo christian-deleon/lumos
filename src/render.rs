@@ -21,8 +21,11 @@ pub struct FrameParams<'a> {
 
 /// Key hints shown on the prompt row while the buffer spans several lines.
 pub struct MultilineHint<'a> {
-    /// Label of the key bound to insert a newline, when one is bound in the active keymap.
+    /// Labels of the keys bound in the active keymap; an unbound action is left out of the hint.
     pub insert_newline: Option<&'a str>,
+    pub indent: Option<&'a str>,
+    /// Keys that move to the previous and next line.
+    pub switch_lines: Option<(&'a str, &'a str)>,
     pub smart_enter: bool,
     /// SGR parameters for the hint text; `None` writes it uncolored.
     pub sgr: Option<&'a str>,
@@ -67,7 +70,12 @@ fn multiline_hint_items(hint: &MultilineHint<'_>) -> Vec<String> {
     if let Some(key) = hint.insert_newline {
         items.push(format!("{key} new line"));
     }
-    items.push("Up/Down switch lines".to_string());
+    if let Some(key) = hint.indent {
+        items.push(format!("{key} indent"));
+    }
+    if let Some((up, down)) = hint.switch_lines {
+        items.push(format!("{up}/{down} switch lines"));
+    }
     items
 }
 
@@ -379,6 +387,8 @@ mod tests {
     fn hint(insert_newline: Option<&str>, smart_enter: bool) -> MultilineHint<'_> {
         MultilineHint {
             insert_newline,
+            indent: Some("Tab"),
+            switch_lines: Some(("Up", "Down")),
             smart_enter,
             sgr: Some("2"),
         }
@@ -388,19 +398,21 @@ mod tests {
     fn multiline_prompt_ends_the_prompt_row_with_hints_so_every_buffer_line_starts_at_column_0() {
         assert_eq!(
             multiline_prompt("PS> ", Some(&hint(Some("Alt+Enter"), false)), 120),
-            "PS>  \x01\x1b[2m\x02[multi-line] Enter run · Alt+Enter new line · Up/Down switch lines\x01\x1b[0m\x02\n"
+            "PS>  \x01\x1b[2m\x02[multi-line] Enter run · Alt+Enter new line · Tab indent · Up/Down switch lines\x01\x1b[0m\x02\n"
         );
         assert_eq!(
             multiline_prompt("PS> ", Some(&hint(None, true)), 120),
-            "PS>  \x01\x1b[2m\x02[multi-line] Enter run when complete · Ctrl+J run now · Up/Down switch lines\x01\x1b[0m\x02\n"
+            "PS>  \x01\x1b[2m\x02[multi-line] Enter run when complete · Ctrl+J run now · Tab indent · Up/Down switch lines\x01\x1b[0m\x02\n"
         );
         let plain = MultilineHint {
             sgr: None,
+            indent: None,
+            switch_lines: Some(("Ctrl+P", "Ctrl+N")),
             ..hint(None, false)
         };
         assert_eq!(
             multiline_prompt("PS> ", Some(&plain), 120),
-            "PS>  [multi-line] Enter run · Up/Down switch lines\n"
+            "PS>  [multi-line] Enter run · Ctrl+P/Ctrl+N switch lines\n"
         );
     }
 

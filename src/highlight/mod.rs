@@ -557,4 +557,34 @@ mod tests {
         let spans = highlight_line(no_vocab, Some(no_vocab.len()), &env);
         assert_eq!(style_at(&spans, no_vocab, "nonexistent_arg"), &Style::Plain);
     }
+
+    #[test]
+    fn pasted_multiline_buffers_terminate_and_treat_newline_as_command_separator() {
+        let env = RichMockEnv {
+            externals: HashSet::from(["ls", "cat"]),
+            builtins: HashSet::from(["echo", "cd"]),
+            aliases: HashMap::new(),
+            paths: HashSet::new(),
+        };
+
+        for line in [
+            "echo one \\\n  two \\\n  three\n",
+            "cd /tmp\nls -la\n",
+            "for f in *; do\n  echo \"$f\"\ndone",
+            "echo $(\nls\n)",
+            "cat <(\nls\n)",
+        ] {
+            let spans = highlight_line(line, Some(line.len()), &env);
+            assert_contiguous_partition(&spans, line);
+        }
+
+        let line = "cd /tmp\nls -la\n";
+        let spans = highlight_line(line, Some(line.len()), &env);
+        assert_eq!(style_at(&spans, line, "ls"), &Style::ValidCommand);
+
+        let line = "for f in *; do\n  echo \"$f\"\ndone";
+        let spans = highlight_line(line, Some(line.len()), &env);
+        assert_eq!(style_at(&spans, line, "echo"), &Style::Builtin);
+        assert_eq!(style_at(&spans, line, "done"), &Style::Keyword);
+    }
 }

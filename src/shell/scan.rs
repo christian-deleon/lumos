@@ -149,7 +149,7 @@ pub fn scan_operator_or_redirect(
                 Some((pos + 1, ControlKind::Operator))
             }
         }
-        b'(' => Some((pos + 1, ControlKind::Operator)),
+        b'\n' | b'(' => Some((pos + 1, ControlKind::Operator)),
         b')' => Some((pos + 1, ControlKind::CloseParen)),
         b'>' | b'<' => Some((scan_redir_tail(bytes, pos, end), ControlKind::Redirect)),
         _ => None,

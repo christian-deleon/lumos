@@ -2451,3 +2451,47 @@ fn configurable_keybindings_remap_disable_auto_reload_warn_and_restore_cleanly()
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn bracketed_multiline_paste_returns_to_prompt_and_runs_every_line() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+
+    let rc = tmp.path().join("bashrc_paste");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='PASTE_PROMPT> '\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             bind 'set enable-bracketed-paste on'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "PASTE_PROMPT> ");
+
+    transcript.clear();
+    master
+        .write_all(b"\x1b[200~echo paste_one \\\n  paste_two\necho paste_three\n\x1b[201~")
+        .expect("bracketed paste");
+    master.write_all(b"\r").expect("enter");
+    expect_out(&mut master, &mut transcript, "paste_one paste_two\r\n");
+    expect_out(&mut master, &mut transcript, "paste_three\r\n");
+    expect_out(&mut master, &mut transcript, "PASTE_PROMPT> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

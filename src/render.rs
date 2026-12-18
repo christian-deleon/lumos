@@ -164,13 +164,21 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
         return None;
     }
 
-    let ghost_rendered = if params.cursor_byte == params.line.len()
-        && end_col + 1 < width
+    let at_end = params.cursor_byte == params.line.len();
+    // At the end of a middle line the ghost fits in the rest of the cursor's row.
+    let ghost_mid_buffer = !at_end && params.line[params.cursor_byte..].starts_with('\n');
+    let ghost_col = if at_end { end_col } else { point_col };
+    let ghost_sgr = params
+        .colors
+        .and_then(|c| c.ghost.as_deref())
+        .unwrap_or("38;5;242");
+    let ghost_rendered = if (at_end || ghost_mid_buffer)
+        && ghost_col + 1 < width
         && let Some(raw_ghost) = params.ghost
         && !raw_ghost.is_empty()
         && !has_terminal_control_chars(raw_ghost)
     {
-        truncate_ghost(raw_ghost, (width - 1) - end_col)
+        truncate_ghost(raw_ghost, (width - 1) - ghost_col)
     } else {
         String::new()
     };
@@ -211,11 +219,7 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
         out.push_str("\r\n");
     }
 
-    if !ghost_rendered.is_empty() {
-        let ghost_sgr = params
-            .colors
-            .and_then(|c| c.ghost.as_deref())
-            .unwrap_or("38;5;242");
+    if at_end && !ghost_rendered.is_empty() {
         let _ = write!(out, "\x1b[0;{ghost_sgr}m");
         out.push_str(&ghost_rendered);
         active_sgr = Some(ghost_sgr);
@@ -230,9 +234,15 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
         let up = end_row - point_row;
         let _ = write!(out, "\x1b[{up}A");
     }
-    out.push('\r');
-    if point_col > 0 {
-        let _ = write!(out, "\x1b[{point_col}C");
+    let return_to_point = if point_col > 0 {
+        format!("\r\x1b[{point_col}C")
+    } else {
+        "\r".to_string()
+    };
+    out.push_str(&return_to_point);
+    if ghost_mid_buffer && !ghost_rendered.is_empty() {
+        let _ = write!(out, "\x1b[0;{ghost_sgr}m{ghost_rendered}\x1b[0m");
+        out.push_str(&return_to_point);
     }
 
     out.push_str("\x1b[?2026l");
@@ -566,6 +576,34 @@ mod tests {
             plain_frame("ls\n", 2, 80, 3),
             "\x1b[?2026h\x1b[1A\r\x1b[2Cls\x1b[K\r\x1b[1B\x1b[K\r\x1b[?2026l"
         );
+    }
+
+    #[test]
+    fn compose_frame_draws_a_ghost_at_the_end_of_a_middle_line_and_returns_to_the_cursor() {
+        let line = "echo a\nb";
+        let spans = [Span {
+            range: 0..line.len(),
+            style: Style::Plain,
+        }];
+        let frame = |cursor_byte: usize, ghost: &str| {
+            compose_frame(&FrameParams {
+                prompt_cols: 2,
+                screen_width: 80,
+                screen_height: None,
+                line,
+                cursor_byte,
+                spans: &spans,
+                ghost: Some(ghost),
+                colors: None,
+            })
+            .expect("frame")
+        };
+        assert_eq!(
+            frame(6, "bc"),
+            "\x1b[?2026h\r\x1b[2Cecho a\x1b[K\r\x1b[1Bb\x1b[K\x1b[1A\r\x1b[8C\x1b[0;38;5;242mbc\x1b[0m\r\x1b[8C\x1b[?2026l"
+        );
+        // Mid-line, the ghost would cover the rest of the line, so it is not drawn.
+        assert_eq!(frame(3, "bc"), plain_frame(line, 2, 80, 3));
     }
 
     #[test]

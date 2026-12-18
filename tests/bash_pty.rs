@@ -2727,21 +2727,26 @@ fn multiline_buffer_edits_with_alt_enter_up_down_home_and_end() {
 }
 
 #[test]
-fn multiline_lines_indent_with_tab_in_their_leading_spaces() {
+fn multiline_lines_indent_with_tab_and_get_history_ghosts_from_the_line_being_typed() {
     let Some(bash) = find_modern_bash() else {
         eprintln!("skipping PTY test: Bash 5+ not found");
         return;
     };
     let lib = shared_lib_path();
     let tmp = tempfile::tempdir().expect("tempdir");
+    let hist = tmp.path().join("history");
+    fs::write(&hist, "echo mid_line_ghost_target\n").expect("seed history");
     let rc = tmp.path().join("bashrc_ml_tab");
     fs::write(
         &rc,
         format!(
             "PS1='MT_PROMPT> '\n\
+             HISTFILE='{}'\n\
+             history -r\n\
              export LUMOS_STATE_DIR='{}'\n\
              enable -f '{}' lumos\n\
              lumos init\n",
+            hist.display(),
             tmp.path().join("state").display(),
             lib.display()
         ),
@@ -2758,6 +2763,23 @@ fn multiline_lines_indent_with_tab_in_their_leading_spaces() {
         .write_all(b"printf '%s|' \"a\x1b\r\tb\"\r")
         .expect("indent second line");
     expect_prompt_after(&mut master, &mut transcript, "a\r\n  b|", "MT_PROMPT> ");
+
+    // 2. On the second line of a loop, history suggests from what that line holds, and Right
+    //    accepts it there.
+    transcript.clear();
+    master
+        .write_all(b"for i in 1; do\x1b\r\techo mid_")
+        .expect("type loop body");
+    expect_out(&mut master, &mut transcript, "line_ghost_target");
+    master
+        .write_all(b"\x1b[C\x1b\rdone\r")
+        .expect("accept ghost and run");
+    expect_prompt_after(
+        &mut master,
+        &mut transcript,
+        "\rmid_line_ghost_target\r\n",
+        "MT_PROMPT> ",
+    );
 
     let _ = master.write_all(b"exit\r");
     drop(master);

@@ -24,7 +24,7 @@ use crate::keybindings::{
 use crate::render::{has_terminal_control_chars, sanitize_for_terminal};
 use crate::shell::parse as parse_shell;
 use crate::stats::now_epoch;
-use crate::suggest::next_suggestion_word;
+use crate::suggest::{next_suggestion_word, suggestion_start};
 use crate::typo::{TypoContext, suggest_typo_fix};
 
 use super::pickers::{on_history_picker, on_subcommand_tree};
@@ -355,7 +355,7 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
         return false;
     };
     let cfg = current_effective_config();
-    if point != line.len() || !cfg.features.suggest {
+    if suggestion_start(&line, point).is_none() || !cfg.features.suggest {
         return false;
     }
     if line.is_empty() && !cfg.features.predict_next {
@@ -371,7 +371,7 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
                 if st.last_ghost.is_empty() {
                     st.last_ghost_line.clear();
                 } else {
-                    st.last_ghost_line.push_str(&word);
+                    st.last_ghost_line = format!("{}{word}{}", &line[..point], &line[point..]);
                 }
                 word
             } else {

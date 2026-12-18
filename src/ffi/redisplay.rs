@@ -18,7 +18,7 @@ use crate::render::{
 use crate::stats::now_epoch;
 use crate::suggest::{
     FuzzySuggestContext, PredictContext, SuggestContext, predict_next_command, suggest_fuzzy,
-    suggest_ghost,
+    suggest_ghost, suggestion_start,
 };
 use crate::typo::{TypoContext, suggest_typo_fix};
 
@@ -628,7 +628,13 @@ fn compute_display_ghost(
         };
 
     let mut history_synced = false;
-    let ghost_opt = if preview_opt.is_none() && want_ghost && at_eol {
+    let suggest_from = (!line.is_empty())
+        .then(|| suggestion_start(line, cursor_byte))
+        .flatten();
+    let ghost_opt = if preview_opt.is_none()
+        && want_ghost
+        && let Some(start) = suggest_from
+    {
         ensure_history_lines_cache(sym, st, cfg);
         history_synced = true;
         let now = now_epoch();
@@ -639,8 +645,8 @@ fn compute_display_ghost(
         }
         let hist_refs: Vec<&str> = st.history_lines_cache.iter().map(String::as_str).collect();
         suggest_ghost(&SuggestContext {
-            line,
-            cursor_byte,
+            line: &line[start..cursor_byte],
+            cursor_byte: cursor_byte - start,
             history: &hist_refs,
             stats: want_frecency.then_some(&st.stats),
             outcomes: Some(st.stats.outcomes()),

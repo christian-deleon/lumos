@@ -82,6 +82,34 @@ pub(super) fn passes_destructive_history_gate(
     good_runs >= min_good && failures <= good_runs
 }
 
+/// Byte offset where the text that suggestions complete begins, or `None` when `point` is not at
+/// the end of its line. A single-line buffer is completed whole; in a multi-line buffer only the
+/// command begun on the cursor's line is, so history matches what is typed on that line.
+#[must_use]
+pub fn suggestion_start(buf: &str, point: usize) -> Option<usize> {
+    if !buf.is_char_boundary(point) || !(point == buf.len() || buf[point..].starts_with('\n')) {
+        return None;
+    }
+    if !buf.contains('\n') {
+        return Some(0);
+    }
+    let before = &buf[..point];
+    let line_start = before.rfind('\n').map_or(0, |nl| nl + 1);
+    let parsed = crate::shell::parse(before);
+    if parsed.unclosed_quote {
+        return None;
+    }
+    let seg = parsed.last_segment().filter(|seg| {
+        seg.command.is_some()
+            || seg.keyword.is_some()
+            || !seg.wrappers.is_empty()
+            || !seg.env_assignments.is_empty()
+    })?;
+    let raw = &before[seg.range.start..];
+    let start = seg.range.start + (raw.len() - raw.trim_start().len());
+    (start >= line_start && start < point).then_some(start)
+}
+
 /// Compute the ghost suffix for `ctx.line` using a 4-tier fallback:
 /// 1. Scope- and frecency-ranked history / stats match (git repo -> directory -> global).
 /// 2. Installed command / alias / function / builtin name match (ranked by frecency).
@@ -295,6 +323,33 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn suggestions_complete_the_command_typed_on_the_cursor_line_of_a_multiline_buffer() {
+        let at_end = |buf: &str| suggestion_start(buf, buf.len());
+        let idx = |buf: &str, needle: &str| buf.rfind(needle).expect("needle");
+
+        assert_eq!(at_end("git st"), Some(0));
+        assert_eq!(at_end("cd /tmp; git st"), Some(0));
+        assert_eq!(suggestion_start("git st", 3), None);
+
+        let buf = "for i in 1 2; do\n  kub";
+        assert_eq!(at_end(buf), Some(idx(buf, "kub")));
+        let buf = "if true; then\n  cd /tmp && git st";
+        assert_eq!(at_end(buf), Some(idx(buf, "git st")));
+        let buf = "for x in a; do\n  kub\ndone";
+        assert_eq!(
+            suggestion_start(buf, idx(buf, "\ndone")),
+            Some(idx(buf, "kub"))
+        );
+        assert_eq!(suggestion_start(buf, idx(buf, "ub\n")), None);
+
+        // The command began on an earlier line, so the text on this line is not a command start.
+        assert_eq!(at_end("echo one \\\n  two"), None);
+        assert_eq!(at_end("echo 'a\nb"), None);
+        assert_eq!(at_end("cat <<EOF\nhel"), None);
+        assert_eq!(at_end("for x in a; do\n  "), None);
+    }
 
     fn cmd_set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| (*s).to_string()).collect()
